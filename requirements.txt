@@ -1,0 +1,6 @@
+playwright
+google-genai
+Pillow
+moviepy
+instagrapi
+requests
