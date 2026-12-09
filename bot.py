@@ -1,4 +1,5 @@
 import os, re, html, json, time, random, subprocess, requests
+from io import BytesIO
 from PIL import Image, ImageDraw, ImageFont
 import imageio_ffmpeg
 from google import genai
@@ -17,6 +18,34 @@ def load_history():
 
 def save_history(h):
     json.dump(h[-500:], open(HISTORY_FILE, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+
+def fetch_product_image(url, title):
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+    # 1. Sayfanın og:image görselini Jina üzerinden dene
+    try:
+        r = requests.get(f"https://jina.ai{url}", headers={"X-Return-Format": "html"}, timeout=15)
+        og = re.search(r'property=["\']og:image["\'][^>]*content=["\'](https://[^"\']+)["\']', html.unescape(r.text))
+        if og and "google" not in og.group(1) and "gstatic" not in og.group(1):
+            img_r = requests.get(og.group(1), headers=headers, timeout=15)
+            img = Image.open(BytesIO(img_r.content)).convert("RGB")
+            if img.width >= 200 and img.height >= 200:
+                return img
+    except Exception:
+        pass
+
+    # 2. Yedek: Wikimedia Commons açık ürün/teknoloji/moda görseli
+    try:
+        q = requests.utils.quote(title.split()[0] + " product")
+        w = requests.get(f"https://wikimedia.org+{q}&gsrlimit=3&prop=imageinfo&iiprop=url&format=json", headers=headers, timeout=15).json()
+        pages = w.get("query", {}).get("pages", {})
+        for p in pages.values():
+            u = p.get("imageinfo", [{}])[0].get("url", "")
+            if u:
+                img_r = requests.get(u, headers=headers, timeout=15)
+                return Image.open(BytesIO(img_r.content)).convert("RGB")
+    except Exception:
+        pass
+    return None
 
 def scrape_products():
     products, seen = [], set()
@@ -48,7 +77,7 @@ def select_best_product(products, history):
     avail = [p for p in products if p["link"] not in history] or products
     if not avail: return None
     client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
-    prompt = f'En cazip indirim/kupon fırsatını seç ve SADECE JSON dön: {{"index": 0, "headline": "ÇOK SATANLARDA\\nDEV İNDİRİM", "short_title": "Kısa ad max 45 karakter", "badge": "kupon fırsatı", "caption": "2 cümle açıklama ve 5 hashtag (link yok)"}} Liste: {json.dumps(avail[:12], ensure_ascii=False)}'
+    prompt = f'En cazip indirim/kupon fırsatını seç ve SADECE JSON dön: {{"index": 0, "headline": "ÇOK SATANLARDA\\nDEV İNDİRİM", "short_title": "Kısa ürün adı max 45 karakter", "badge": "sepette ekstra indirim", "caption": "2 cümle açıklama ve 5 hashtag (link yok)"}} Liste: {json.dumps(avail[:12], ensure_ascii=False)}'
     try:
         res = client.models.generate_content(model="gemini-2.5-flash", contents=prompt)
         data = json.loads(res.text.strip().replace("```json", "").replace("```", "").strip())
@@ -81,7 +110,7 @@ def create_media(product):
         ftitle = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 44)
         fprice = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 72)
         fbtn = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 40)
-        ftag = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 38)
+        ftag = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 42)
     except Exception:
         fpill = fhead = ftitle = fprice = fbtn = ftag = ImageFont.load_default()
 
@@ -95,9 +124,19 @@ def create_media(product):
         draw.text((W // 2, hy), line.upper(), fill=(255, 255, 255), font=fhead, anchor="mm")
         hy += 75
 
+    # Beyaz ana ürün kartı
     draw.rounded_rectangle([65, 390, W - 65, 1340], radius=55, fill=(255, 255, 255))
     draw.rounded_rectangle([180, 445, W - 180, 960], radius=30, fill=(244, 244, 246))
-    draw.text((W // 2, 700), product["store"].upper(), fill=(230, 75, 45), font=fprice, anchor="mm")
+
+    # Gerçek ürün görselini orta çerçeveye yerleştir
+    prod_img = fetch_product_image(product["link"], product["short_title"])
+    if prod_img:
+        prod_img.thumbnail((680, 490), Image.Resampling.LANCZOS)
+        px = (W - prod_img.width) // 2
+        py = 445 + (515 - prod_img.height) // 2
+        bg.paste(prod_img, (px, py))
+    else:
+        draw.text((W // 2, 700), product["store"].upper(), fill=(230, 75, 45), font=fprice, anchor="mm")
 
     words = product["short_title"].split()
     draw.text((W // 2, 1020), " ".join(words[:4]), fill=(30, 30, 35), font=ftitle, anchor="mm")
@@ -108,15 +147,18 @@ def create_media(product):
     draw.rounded_rectangle([250, 1235, W - 250, 1300], radius=32, fill=(253, 237, 232))
     draw.text((W // 2, 1267), product["badge"], fill=(216, 67, 21), font=fpill, anchor="mm")
 
+    # "ÜRÜNÜ İNCELE" butonu
     draw.rounded_rectangle([300, 1400, W - 300, 1505], radius=52, fill=(32, 24, 24))
     draw.text((W // 2, 1452), "ÜRÜNÜ İNCELE", fill=(255, 255, 255), font=fbtn, anchor="mm")
-    draw.text((W // 2, 1825), "#tanıtım", fill=(255, 255, 255), font=ftag, anchor="mm")
+
+    # Alttaki #tanıtım yazısı büyütüldü
+    draw.text((W // 2, 1820), "#tanıtım", fill=(255, 255, 255), font=ftag, anchor="mm")
 
     bg.save("story.jpg", quality=95)
     subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(), "-y", "-loop", "1", "-i", "story.jpg", "-c:v", "libx264", "-t", "7", "-pix_fmt", "yuv420p", "reel.mp4"], check=True)
     return "story.jpg", "reel.mp4"
 
-def upload_asset(file_path, file_name, ctype):
+def upload_both_assets(story_path, reel_path, ts):
     repo, gh_token = os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_TOKEN"]
     api = "https://api." + "github.com"
     h = {"Authorization": f"Bearer {gh_token}", "Accept": "application/vnd.github+json"}
@@ -125,9 +167,12 @@ def upload_asset(file_path, file_name, ctype):
         requests.delete(f"{api}/repos/{repo}/releases/{r_old.json()['id']}", headers=h, timeout=20)
     r_rel = requests.post(f"{api}/repos/{repo}/releases", headers=h, json={"tag_name": "media-host", "name": "Media Host"}, timeout=20).json()
     up_url = r_rel["upload_url"].split("{")[0]
-    with open(file_path, "rb") as f:
-        r_up = requests.post(f"{up_url}?name={file_name}", headers={"Authorization": f"Bearer {gh_token}", "Content-Type": ctype}, data=f.read(), timeout=60).json()
-    return r_up["browser_download_url"]
+
+    with open(story_path, "rb") as f1:
+        s_up = requests.post(f"{up_url}?name=story_{ts}.jpg", headers={"Authorization": f"Bearer {gh_token}", "Content-Type": "image/jpeg"}, data=f1.read(), timeout=60).json()
+    with open(reel_path, "rb") as f2:
+        r_up = requests.post(f"{up_url}?name=reel_{ts}.mp4", headers={"Authorization": f"Bearer {gh_token}", "Content-Type": "video/mp4"}, data=f2.read(), timeout=60).json()
+    return s_up["browser_download_url"], r_up["browser_download_url"]
 
 def main():
     history = load_history()
@@ -136,32 +181,3 @@ def main():
     if not chosen: return
     print("Seçilen:", chosen["store"], "-", chosen["title"])
     s_path, r_path = create_media(chosen)
-    ts = int(time.time())
-    s_url = upload_asset(s_path, f"story_{ts}.jpg", "image/jpeg")
-    r_url = upload_asset(r_path, f"reel_{ts}.mp4", "video/mp4")
-
-    ig_id, token = os.environ["IG_USER_ID"].strip(), os.environ["IG_ACCESS_TOKEN"].strip()
-    fb_host = "graph." + "facebook.com"
-    base = f"https://{fb_host}/v21.0/{ig_id}"
-
-    cap = f"{chosen['caption']}\n\n🔗 Ürün linki hikayede!\n#tanıtım"
-    r_reel = requests.post(f"{base}/media", data={"media_type": "REELS", "video_url": r_url, "caption": cap, "share_to_feed": "true", "access_token": token}, timeout=30).json()
-    print("Reels konteyner:", r_reel)
-    if "id" in r_reel:
-        for _ in range(12):
-            time.sleep(5)
-            st = requests.get(f"https://{fb_host}/v21.0/{r_reel['id']}", params={"fields": "status_code", "access_token": token}, timeout=20).json()
-            if st.get("status_code") == "FINISHED": break
-        pub = requests.post(f"{base}/media_publish", data={"creation_id": r_reel["id"], "access_token": token}, timeout=30).json()
-        print("Reels yayın:", pub)
-        if "id" in pub:
-            history.append(chosen["link"])
-            save_history(history)
-
-    r_st = requests.post(f"{base}/media", data={"image_url": s_url, "media_type": "STORIES", "access_token": token}, timeout=30).json()
-    if "id" in r_st:
-        time.sleep(5)
-        print("Hikaye yayın:", requests.post(f"{base}/media_publish", data={"creation_id": r_st["id"], "access_token": token}, timeout=30).json())
-
-if __name__ == "__main__":
-    main()
