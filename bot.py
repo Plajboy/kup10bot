@@ -6,7 +6,6 @@ from instagrapi import Client
 from instagrapi.types import StoryLink
 
 HISTORY_FILE = "history.json"
-# Jina Reader üzerinden Trendyol çok satanlar sayfasını bot engeline takılmadan çeker
 TARGET_URL = "https://jina.ai"
 
 def load_history():
@@ -28,28 +27,43 @@ def scrape_products():
     text = resp.text
     print(f"Çekilen sayfa uzunluğu: {len(text)} karakter")
 
-    # Markdown formatındaki ürün görselleri, başlıkları ve linklerini yakala
-    # Format: [![Başlık](img_url)...](product_url)
-    pattern = re.findall(r'\[!\[(.*?)\]\((https://cdn\.dsmcdn\.com/[^\)]+)\).*?\]\((https://www\.trendyol\.com/[^\)]+-p-\d+[^\)]*)\)', text)
-    
+    # Tüm ürün linklerini (-p- içeren) bul
+    raw_links = re.findall(r'\((https?://[^\s\)]*-p-\d+[^\s\)]*)\)', text)
     products = []
     seen = set()
-    for title, img_url, link in pattern:
+
+    for link in raw_links:
         clean_link = link.split("?")[0]
-        if clean_link in seen or len(title.strip()) < 5:
+        if clean_link in seen:
             continue
-        seen.add(clean_link)
 
-        # Linkin hemen sonrasındaki fiyat bilgisini metinden bul
         idx = text.find(link)
-        snippet = text[idx:idx+300] if idx != -1 else ""
-        prices = re.findall(r'(\d[\d\.,]*\s*TL)', snippet)
+        # Linkin etrafındaki 800 karakterlik bloktan görsel, başlık ve fiyat çıkar
+        block = text[max(0, idx - 500):min(len(text), idx + 500)]
+        
+        imgs = re.findall(r'https?://[^\s\)]+\.(?:jpg|jpeg|png|webp)', block)
+        valid_imgs = [i for i in imgs if "dsmcdn" in i or "trendyol" in i]
+        if not valid_imgs:
+            continue
 
+        prices = re.findall(r'(\d[\d\.,]*\s*TL)', block)
+        if not prices:
+            continue
+
+        # URL'den temiz ürün adı oluştur veya alt metinden al
+        alt_match = re.search(r'!\[([^\]]{5,100})\]', block)
+        if alt_match and "logo" not in alt_match.group(1).lower():
+            title = alt_match.group(1).strip()
+        else:
+            slug = clean_link.split("/")[-1].split("-p-")[0].replace("-", " ").title()
+            title = slug
+
+        seen.add(clean_link)
         products.append({
-            "title": title.strip(),
+            "title": title,
             "link": clean_link,
-            "img_url": img_url,
-            "price": prices[-1] if prices else "İndirimli Fiyat",
+            "img_url": valid_imgs[0],
+            "price": prices[-1],
             "old_price": prices[0] if len(prices) > 1 and prices[0] != prices[-1] else ""
         })
         if len(products) >= 20:
