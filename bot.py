@@ -1,13 +1,13 @@
-import os, json, time, random, subprocess, requests
+import os, re, json, time, random, subprocess, requests
 from io import BytesIO
 from PIL import Image, ImageDraw, ImageFont
-from playwright.sync_api import sync_playwright
 from google import genai
 from instagrapi import Client
 from instagrapi.types import StoryLink
 
 HISTORY_FILE = "history.json"
-TRENDYOL_URL = "https://trendyol.com"
+# Jina Reader üzerinden Trendyol çok satanlar sayfasını bot engeline takılmadan çeker
+TARGET_URL = "https://jina.ai"
 
 def load_history():
     if os.path.exists(HISTORY_FILE):
@@ -20,59 +20,42 @@ def save_history(history):
         json.dump(history[-500:], f, ensure_ascii=False, indent=2)
 
 def scrape_products():
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        "Accept": "text/plain"
+    }
+    resp = requests.get(TARGET_URL, headers=headers, timeout=60)
+    text = resp.text
+    print(f"Çekilen sayfa uzunluğu: {len(text)} karakter")
+
+    # Markdown formatındaki ürün görselleri, başlıkları ve linklerini yakala
+    # Format: [![Başlık](img_url)...](product_url)
+    pattern = re.findall(r'\[!\[(.*?)\]\((https://cdn\.dsmcdn\.com/[^\)]+)\).*?\]\((https://www\.trendyol\.com/[^\)]+-p-\d+[^\)]*)\)', text)
+    
     products = []
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True, args=["--disable-blink-features=AutomationControlled"])
-        context = browser.new_context(
-            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-            viewport={"width": 1920, "height": 1080}, locale="tr-TR", timezone_id="Europe/Istanbul"
-        )
-        page = context.new_page()
-        page.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined})")
-        page.goto(TRENDYOL_URL, wait_until="domcontentloaded", timeout=60000)
-        page.wait_for_timeout(7000)
-        page.mouse.wheel(0, 1500)
-        page.wait_for_timeout(3000)
+    seen = set()
+    for title, img_url, link in pattern:
+        clean_link = link.split("?")[0]
+        if clean_link in seen or len(title.strip()) < 5:
+            continue
+        seen.add(clean_link)
 
-        print("Sayfa başlığı:", page.title())
+        # Linkin hemen sonrasındaki fiyat bilgisini metinden bul
+        idx = text.find(link)
+        snippet = text[idx:idx+300] if idx != -1 else ""
+        prices = re.findall(r'(\d[\d\.,]*\s*TL)', snippet)
 
-        links = page.query_selector_all("a[href*='-p-']")
-        seen_urls = set()
+        products.append({
+            "title": title.strip(),
+            "link": clean_link,
+            "img_url": img_url,
+            "price": prices[-1] if prices else "İndirimli Fiyat",
+            "old_price": prices[0] if len(prices) > 1 and prices[0] != prices[-1] else ""
+        })
+        if len(products) >= 20:
+            break
 
-        for a in links:
-            try:
-                href = a.get_attribute("href")
-                if not href: continue
-                clean_link = f"https://trendyol.com{href.split('?')[0]}" if href.startswith("/") else href.split('?')[0]
-                if clean_link in seen_urls: continue
-
-                img = a.query_selector("img")
-                img_url = img.get_attribute("src") if img else None
-                if not img_url or "http" not in img_url: continue
-
-                raw_text = a.inner_text().strip()
-                lines = [line.strip() for line in raw_text.split("\n") if line.strip()]
-                if len(lines) < 2: continue
-
-                prices = [l for l in lines if "TL" in l]
-                non_prices = [l for l in lines if "TL" not in l and len(l) > 3]
-
-                if not prices or not non_prices: continue
-
-                seen_urls.add(clean_link)
-                products.append({
-                    "title": " ".join(non_prices[:2]),
-                    "link": clean_link,
-                    "img_url": img_url,
-                    "price": prices[-1],
-                    "old_price": prices[0] if len(prices) > 1 and prices[0] != prices[-1] else ""
-                })
-                if len(products) >= 20:
-                    break
-            except Exception:
-                continue
-        browser.close()
-    print(f"Çekilen ürün sayısı: {len(products)}")
+    print(f"Bulunan ürün sayısı: {len(products)}")
     return products
 
 def select_best_product(products, history):
