@@ -1,6 +1,7 @@
 import os, re, html, json, time, random, subprocess, requests
 from io import BytesIO
 from PIL import Image, ImageDraw, ImageFont
+import imageio_ffmpeg
 from google import genai
 from instagrapi import Client
 from instagrapi.types import StoryLink
@@ -24,21 +25,17 @@ def scrape_products():
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     }
 
-    # URL'leri kırpılmaya karşı güvenli şekilde oluştur
     g_host = "news." + "google.com"
-    dh_host = "www." + "donanimhaber.com"
-
     rss_sources = [
-        f"https://{dh_host}/rss/tum/sicak-firsatlar/",
-        f"https://{g_host}/rss/search?q=trendyol+indirim&hl=tr&gl=TR&ceid=TR:tr",
-        f"https://{g_host}/rss/search?q=indirim+kampanya+firsat&hl=tr&gl=TR&ceid=TR:tr"
+        f"https://{g_host}/rss/search?q=trendyol+indirim+kampanya&hl=tr&gl=TR&ceid=TR:tr",
+        f"https://{g_host}/rss/search?q=amazon+indirim+firsati+TL&hl=tr&gl=TR&ceid=TR:tr",
+        f"https://{g_host}/rss/search?q=hepsiburada+indirim+firsat&hl=tr&gl=TR&ceid=TR:tr"
     ]
 
     for rss_url in rss_sources:
         try:
             resp = requests.get(rss_url, headers=headers, timeout=25)
             items = re.findall(r'<item>(.*?)</item>', resp.text, re.DOTALL)
-            print(f"Kaynak tarandı: {len(items)} öğe bulundu")
 
             for item in items[:15]:
                 title_m = re.search(r'<title>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</title>', item, re.DOTALL)
@@ -48,28 +45,25 @@ def scrape_products():
 
                 title = html.unescape(title_m.group(1)).split(" - ")[0].strip()
                 link = link_m.group(1).strip()
-                if link in seen or len(title) < 8:
+                if link in seen or len(title) < 10:
                     continue
                 seen.add(link)
-
-                img_m = re.search(r'url=["\'](https://[^"\']+\.(?:jpg|jpeg|png|webp))["\']', item)
-                img_url = img_m.group(1) if img_m else "https://unsplash.com"
 
                 products.append({
                     "title": title,
                     "link": link,
-                    "img_url": img_url,
+                    "img_url": "https://unsplash.com",
                     "price": "GÜNÜN FIRSATI",
                     "old_price": ""
                 })
-                if len(products) >= 8:
+                if len(products) >= 10:
                     break
         except Exception as e:
             print(f"Kaynak hatası: {e}")
-        if len(products) >= 8:
+        if len(products) >= 10:
             break
 
-    print(f"Hazırlanan toplam fırsat: {len(products)}")
+    print(f"Hazırlanan indirim fırsatı: {len(products)}")
     return products
 
 def select_best_product(products, history):
@@ -79,7 +73,7 @@ def select_best_product(products, history):
     if not available:
         return None
     client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
-    prompt = f'Aşağıdaki listeden en cazip 1 fırsatı seç ve SADECE JSON dön: {{"index": 0, "badge": "SÜPER FIRSAT", "caption": "2 cümle heyecanlı Instagram açıklaması ve 5 Türkçe hashtag"}} Liste: {json.dumps(available, ensure_ascii=False)}'
+    prompt = f'Aşağıdaki listeden alışveriş/indirimle en ilgili 1 fırsatı seç (haber değil indirim fırsatı seç) ve SADECE JSON dön: {{"index": 0, "badge": "SÜPER FIRSAT", "caption": "2 cümle heyecanlı Instagram açıklaması ve 5 Türkçe hashtag"}} Liste: {json.dumps(available, ensure_ascii=False)}'
     try:
         res = client.models.generate_content(model="gemini-2.5-flash", contents=prompt)
         data = json.loads(res.text.strip().replace("```json", "").replace("```", "").strip())
@@ -122,7 +116,9 @@ def create_media(product):
     draw.text((W // 2, 1530), product["price"], fill=(255, 255, 255), font=fp, anchor="mm")
     draw.text((W // 2, 1790), "DETAYLAR İÇİN LİNKE TIKLA", fill=(255, 255, 255), font=ft, anchor="mm")
     bg.save("story.jpg", quality=95)
-    subprocess.run(["ffmpeg", "-y", "-loop", "1", "-i", "story.jpg", "-c:v", "libx264", "-t", "7", "-pix_fmt", "yuv420p", "reel.mp4"], check=True)
+
+    ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+    subprocess.run([ffmpeg_exe, "-y", "-loop", "1", "-i", "story.jpg", "-c:v", "libx264", "-t", "7", "-pix_fmt", "yuv420p", "reel.mp4"], check=True)
     return "story.jpg", "reel.mp4"
 
 def main():
@@ -135,6 +131,7 @@ def main():
     if not chosen: return
     print("Seçilen fırsat:", chosen["title"])
     story_path, reel_path = create_media(chosen)
+    print("Görsel ve Reels oluşturuldu!")
     cl = Client()
     cl.delay_range = [2, 5]
     cl.login(os.environ["IG_USERNAME"], os.environ["IG_PASSWORD"])
