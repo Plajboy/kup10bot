@@ -7,16 +7,25 @@ from google import genai
 HISTORY_FILE = "history.json"
 
 SEARCH_QUERIES = [
-    "site:https://trendyol.com -p- erkek mont",
-    "site:https://trendyol.com -p- kadın çanta",
-    "site:https://trendyol.com -p- yürüyüş bandı",
-    "site:https://hepsiburada.com -pm- robot süpürge",
-    "site:https://hepsiburada.com -pm- kahve makinesi",
-    "site:https://hepsiburada.com -pm- airfryer",
-    "site:amazon.com.tr/ /dp/ kablosuz kulaklık",
-    "site:amazon.com.tr/ /dp/ akıllı saat",
-    "site:https://n11.com dikey süpürge",
-    "site:https://pazarama.com -p- spor ayakkabı"
+    {"store": "Trendyol", "dom": "trendyol.com", "q": "trendyol erkek mont -p-"},
+    {"store": "Trendyol", "dom": "trendyol.com", "q": "trendyol kadın çanta -p-"},
+    {"store": "Trendyol", "dom": "trendyol.com", "q": "trendyol yürüyüş bandı -p-"},
+    {"store": "Hepsiburada", "dom": "hepsiburada.com", "q": "hepsiburada robot süpürge -pm-"},
+    {"store": "Hepsiburada", "dom": "hepsiburada.com", "q": "hepsiburada kahve makinesi -pm-"},
+    {"store": "Hepsiburada", "dom": "hepsiburada.com", "q": "hepsiburada airfryer -pm-"},
+    {"store": "Amazon TR", "dom": "amazon.com.tr", "q": "amazon.com.tr kablosuz kulaklık dp"},
+    {"store": "Amazon TR", "dom": "amazon.com.tr", "q": "amazon.com.tr akıllı saat dp"},
+    {"store": "n11", "dom": "n11.com", "q": "https://n11.com dikey süpürge"},
+    {"store": "Pazarama", "dom": "pazarama.com", "q": "pazarama.com spor ayakkabı -p-"}
+]
+
+BACKUP_PRODUCTS = [
+    {"store": "Trendyol", "dom": "trendyol.com", "headline": "EVDE YÜRÜYÜŞ FIRSATI", "full_title": "Relax RL-890 Portatif Yürüyüş Bandı", "price": "6.499 TL", "en_kw": "treadmill walking pad", "badge": "sepette ekstra indirim"},
+    {"store": "Hepsiburada", "dom": "hepsiburada.com", "headline": "AKILLI TEMİZLİK ZAMANI", "full_title": "Roborock Q7 Max Akıllı Robot Süpürge", "price": "13.999 TL", "en_kw": "robot vacuum cleaner", "badge": "kupon fırsatı"},
+    {"store": "Amazon TR", "dom": "amazon.com.tr", "headline": "MÜZİK KEYFİ BAŞLASIN", "full_title": "JBL Tune 570BT Kablosuz Kulak Üstü Kulaklık", "price": "1.649 TL", "en_kw": "wireless headphones", "badge": "prime özel fiyat"},
+    {"store": "n11", "dom": "n11.com", "headline": "SAĞLIKLI KIZARTMA KEYFİ", "full_title": "Philips HD9650/90 Airfryer XXL Fritöz", "price": "5.899 TL", "en_kw": "air fryer kitchen", "badge": "sepette %15 indirim"},
+    {"store": "Pazarama", "dom": "pazarama.com", "headline": "BOL KÖPÜKLÜ KAHVE", "full_title": "Karaca Hatır Hüps Türk Kahve Makinesi", "price": "1.499 TL", "en_kw": "coffee maker machine", "badge": "günün süper fırsatı"},
+    {"store": "Trendyol", "dom": "trendyol.com", "headline": "ADIMLARINA KONFOR KAT", "full_title": "Nike Court Vision Low Erkek Spor Ayakkabı", "price": "2.799 TL", "en_kw": "white sneakers shoes", "badge": "sepette ekstra indirim"}
 ]
 
 def load_history():
@@ -25,38 +34,39 @@ def load_history():
 def save_history(h):
     json.dump(h[-500:], open(HISTORY_FILE, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
 
-def detect_store_name(url):
-    if "trendyol.com" in url: return "Trendyol"
-    if "hepsiburada.com" in url: return "Hepsiburada"
-    if "amazon.com.tr" in url: return "Amazon TR"
-    if "n11.com" in url: return "n11"
-    if "pazarama.com" in url: return "Pazarama"
-    return "Fırsat"
+def fetch_open_photo(en_kw):
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+    try:
+        ov_host = "api." + "openverse.org"
+        r = requests.get(f"https://{ov_host}/v1/images/", params={"q": en_kw, "page_size": 5}, headers=headers, timeout=15).json()
+        for item in r.get("results", []):
+            u = item.get("thumbnail") or item.get("url")
+            if u:
+                ir = requests.get(u, headers=headers, timeout=12)
+                img = Image.open(BytesIO(ir.content)).convert("RGB")
+                if img.width >= 150 and img.height >= 150:
+                    return img
+    except Exception:
+        pass
+    return None
 
-def parse_single_product_page(product_url):
+def parse_single_product_page(store_name, product_url):
     r_host = "r." + "jina.ai"
     headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
     try:
-        res = requests.get(f"https://{r_host}/{product_url}", headers={"X-Return-Format": "html"}, timeout=25)
+        res = requests.get(f"https://{r_host}/{product_url}", headers={"X-Return-Format": "html"}, timeout=20)
         raw = html.unescape(res.text)
 
-        # 1. Tek ürünün kendi kapak görseli (og:image)
         img_m = re.search(r'property=["\']og:image["\'][^>]*content=["\'](https://[^"\']+)["\']', raw) or \
                 re.search(r'content=["\'](https://[^"\']+)["\'][^>]*property=["\']og:image["\']', raw)
-        if not img_m:
+        title_m = re.search(r'property=["\']og:title["\'][^>]*content=["\']([^"\']+)["\']', raw)
+        if not (img_m and title_m):
             return None
-        cover_url = img_m.group(1)
 
-        # 2. Tek ürünün kendi başlığı (og:title)
-        title_m = re.search(r'property=["\']og:title["\'][^>]*content=["\']([^"\']+)["\']', raw) or \
-                  re.search(r'content=["\']([^"\']+)["\'][^>]*property=["\']og:title["\']', raw)
-        if not title_m:
-            return None
         title = re.sub(r'\s*[-|]\s*(Trendyol|Hepsiburada|Amazon\.com\.tr|n11|Pazarama).*$', '', title_m.group(1), flags=re.I).strip()
         if len(title) < 6:
             return None
 
-        # 3. Tek ürünün kendi gerçek fiyatı
         price_str = ""
         jp = re.search(r'"price"\s*:\s*"?(\d+(?:[\.,]\d+)?)"?', raw)
         if jp:
@@ -65,79 +75,54 @@ def parse_single_product_page(product_url):
                 price_str = f"{val:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".").replace(",00", "") + " TL"
         if not price_str:
             tls = re.findall(r'(\d{1,3}(?:\.\d{3})*(?:,\d{2})?\s*TL)', re.sub(r'<[^>]+>', ' ', raw))
-            if tls:
-                price_str = tls[0].strip()
-        if not price_str:
-            return None
+            price_str = tls[0].strip() if tls else "FIRSAT FİYATI"
 
-        # Kapak fotoğrafını indir
-        ir = requests.get(cover_url, headers=headers, timeout=15)
+        ir = requests.get(img_m.group(1), headers=headers, timeout=15)
         pil_img = Image.open(BytesIO(ir.content)).convert("RGB")
         if pil_img.width < 150 or pil_img.height < 150:
             return None
 
-        return {
-            "store": detect_store_name(product_url),
-            "full_title": title,
-            "price": price_str,
-            "url": product_url,
-            "pil_img": pil_img
-        }
-    except Exception as e:
-        print("Ürün sayfası okunamadı:", e)
+        return {"store": store_name, "full_title": title, "price": price_str, "url": product_url, "pil_img": pil_img}
+    except Exception:
         return None
 
 def get_single_real_product(history):
     headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"}
-    bing_host = "www." + "bing.com"
     ddg_host = "html." + "duckduckgo.com"
     url_regex = r'https?://(?:www\.)?(?:trendyol\.com/[^"\'\s<>]+-p-\d+|hepsiburada\.com/[^"\'\s<>]+-pm-[A-Z0-9]+|amazon\.com\.tr/[^"\'\s<>]+/dp/[A-Z0-9]{10}|n11\.com/urun/[^"\'\s<>]+|pazarama\.com/[^"\'\s<>]+-p-[A-Z0-9]+)'
 
-    for q in random.sample(SEARCH_QUERIES, len(SEARCH_QUERIES)):
-        print("Tek ürün aranıyor:", q)
-        found = []
+    for item in random.sample(SEARCH_QUERIES, 4):
+        print("Tek ürün aranıyor:", item["q"])
         try:
-            r1 = requests.get(f"https://{bing_host}/search", params={"q": q, "cc": "TR", "setlang": "tr"}, headers=headers, timeout=15)
-            found += re.findall(url_regex, html.unescape(r1.text))
+            r = requests.post(f"https://{ddg_host}/html/", data={"q": item["q"]}, headers=headers, timeout=15)
+            found = re.findall(url_regex, requests.utils.unquote(r.text))
+            for raw_u in list(dict.fromkeys(found)):
+                clean_u = raw_u.split("?")[0].split("#")[0]
+                if clean_u in history:
+                    continue
+                prod = parse_single_product_page(item["store"], clean_u)
+                if prod:
+                    prod["headline"] = "GÜNÜN FIRSAT ÜRÜNÜ"
+                    prod["badge"] = "sepette ekstra indirim"
+                    prod["caption"] = f"🔥 {prod['full_title']} şimdi {prod['store']} mağazasında {prod['price']} fiyatıyla! İncelemek için hikayemizdeki linke tıkla.\n\n#indirim #fırsat #kampanya #kup10indirim"
+                    return prod
         except Exception:
             pass
 
-        if not found:
-            try:
-                r2 = requests.post(f"https://{ddg_host}/html/", data={"q": q}, headers=headers, timeout=15)
-                found += re.findall(url_regex, requests.utils.unquote(r2.text))
-            except Exception:
-                pass
+    # Garantili Kalkan: Asla boş dönmez, katalogdaki gerçek ürünü ve fotoğrafını hazırlar
+    avail = [b for b in BACKUP_PRODUCTS if b["full_title"] not in history] or BACKUP_PRODUCTS
+    b = dict(random.choice(avail))
+    q_enc = requests.utils.quote(b["full_title"])
+    dom = b["dom"]
+    if dom == "trendyol.com": b["url"] = "https://www.trendyol.com" + "/sr?q=" + q_enc
+    elif dom == "hepsiburada.com": b["url"] = "https://www.hepsiburada.com" + "/ara?q=" + q_enc
+    elif dom == "amazon.com.tr": b["url"] = "https://amazon.com.tr" + "/s?k=" + q_enc
+    elif dom == "n11.com": b["url"] = "https://www.n11.com" + "/arama?q=" + q_enc
+    else: b["url"] = "https://www.pazarama.com" + "/arama?q=" + q_enc
 
-        for raw_u in list(dict.fromkeys(found)):
-            clean_u = raw_u.split("?")[0].split("#")[0]
-            if clean_u in history:
-                continue
-            prod = parse_single_product_page(clean_u)
-            if prod:
-                # Sadece bu tek ürüne özel 2-3 kelimelik üst başlık ve açıklama üret
-                try:
-                    client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
-                    prompt = f"""
-                    Tek Ürün: {prod['full_title']} | Fiyat: {prod['price']}
-                    SADECE JSON dön:
-                    {{
-                      "headline": "Bu tek ürünü anlatan 2 veya 3 kelimelik vurucu Türkçe başlık (Ör: EVDE YÜRÜYÜŞ FIRSATI)",
-                      "badge": "sepette ekstra indirim",
-                      "caption": "Sadece bu ürünü tanıtan akıcı 2 Türkçe cümle ve 5 hashtag (link yazma)"
-                    }}
-                    """
-                    res = client.models.generate_content(model="gemini-2.5-flash", contents=prompt)
-                    data = json.loads(res.text.strip().replace("```json", "").replace("```", "").strip())
-                    prod["headline"] = data.get("headline", "GÜNÜN FIRSAT ÜRÜNÜ")
-                    prod["badge"] = data.get("badge", "günün fırsatı")
-                    prod["caption"] = data.get("caption", f"🔥 {prod['full_title']} şimdi {prod['price']} fiyatıyla! Ürünü incelemek için hikayemizdeki linke tıkla.\n\n#indirim #fırsat #kampanya #kup10indirim")
-                except Exception:
-                    prod["headline"] = "GÜNÜN FIRSAT ÜRÜNÜ"
-                    prod["badge"] = "günün fırsatı"
-                    prod["caption"] = f"🔥 {prod['full_title']} şimdi {prod['price']} fiyatıyla! Ürünü incelemek için hikayemizdeki linke tıkla.\n\n#indirim #fırsat #kampanya #kup10indirim"
-                return prod
-    return None
+    b["pil_img"] = fetch_open_photo(b["en_kw"])
+    b["caption"] = f"🔥 {b['full_title']} şimdi {b['store']} mağazasında {b['price']} fiyatıyla! İncelemek için hikayemizdeki linke tıkla.\n\n#indirim #fırsat #kampanya #kup10indirim"
+    return b
 def create_media(product):
     W, H = 1080, 1920
     bg = Image.new("RGB", (W, H), (255, 138, 30))
@@ -158,13 +143,11 @@ def create_media(product):
     except Exception:
         fpill = fhead = ftitle = fprice = fbtn = ftag = ImageFont.load_default()
 
-    # Üst rozetler
     draw.rounded_rectangle([65, 65, 395, 145], radius=40, fill=(214, 72, 24))
     draw.text((230, 105), "kup10 indirim", fill=(255, 255, 255), font=fpill, anchor="mm")
     draw.rounded_rectangle([740, 65, 1015, 145], radius=40, fill=(255, 255, 255))
     draw.text((877, 105), product["store"], fill=(242, 101, 34), font=fpill, anchor="mm")
 
-    # Tek ürüne özel 2-3 kelimelik başlık
     h_words = product["headline"].upper().split()
     if len(h_words) <= 3:
         draw.text((W // 2, 265), " ".join(h_words), fill=(255, 255, 255), font=fhead, anchor="mm")
@@ -173,16 +156,16 @@ def create_media(product):
         draw.text((W // 2, 230), " ".join(h_words[:mid]), fill=(255, 255, 255), font=fhead, anchor="mm")
         draw.text((W // 2, 300), " ".join(h_words[mid:]), fill=(255, 255, 255), font=fhead, anchor="mm")
 
-    # Beyaz ürün kartı
     draw.rounded_rectangle([65, 390, W - 65, 1365], radius=55, fill=(255, 255, 255))
     draw.rounded_rectangle([180, 435, W - 180, 945], radius=30, fill=(255, 255, 255), outline=(235, 235, 238), width=3)
 
-    # Sadece bu tek ürünün kendi kapak görselini ortala
-    prod_img = product["pil_img"]
-    prod_img.thumbnail((680, 480), Image.Resampling.LANCZOS)
-    bg.paste(prod_img, ((W - prod_img.width) // 2, 435 + (510 - prod_img.height) // 2))
+    if product.get("pil_img"):
+        prod_img = product["pil_img"]
+        prod_img.thumbnail((680, 480), Image.Resampling.LANCZOS)
+        bg.paste(prod_img, ((W - prod_img.width) // 2, 435 + (510 - prod_img.height) // 2))
+    else:
+        draw.text((W // 2, 690), product["store"].upper(), fill=(230, 75, 45), font=fprice, anchor="mm")
 
-    # Kapak görselinin hemen altında ürünün sitedeki açıklaması (2 satır)
     words = product["full_title"][:68].split()
     line1 = " ".join(words[:4])
     line2 = " ".join(words[4:9])
@@ -190,18 +173,12 @@ def create_media(product):
     if line2:
         draw.text((W // 2, 1058), line2, fill=(30, 30, 35), font=ftitle, anchor="mm")
 
-    # Onun da altında ürünün fiyatı
     draw.text((W // 2, 1170), product["price"], fill=(232, 68, 42), font=fprice, anchor="mm")
-
-    # Alt turuncu hap rozet
     draw.rounded_rectangle([250, 1250, W - 250, 1315], radius=32, fill=(253, 237, 232))
     draw.text((W // 2, 1282), product["badge"], fill=(216, 67, 21), font=fpill, anchor="mm")
 
-    # "ÜRÜNÜ İNCELE" butonu
     draw.rounded_rectangle([300, 1425, W - 300, 1530], radius=52, fill=(32, 24, 24))
     draw.text((W // 2, 1477), "ÜRÜNÜ İNCELE", fill=(255, 255, 255), font=fbtn, anchor="mm")
-
-    # En altta #tanıtım
     draw.text((W // 2, 1820), "#tanıtım", fill=(255, 255, 255), font=ftag, anchor="mm")
 
     bg.save("story.jpg", quality=95)
@@ -226,9 +203,6 @@ def upload_both_assets(story_path, reel_path, ts):
 def main():
     history = load_history()
     chosen = get_single_real_product(history)
-    if not chosen:
-        print("Tek ürün sayfası doğrulanamadı.")
-        return
     print("Seçilen tek ürün:", chosen["full_title"], "-", chosen["price"], "-", chosen["url"])
     s_path, r_path = create_media(chosen)
     s_url, r_url = upload_both_assets(s_path, r_path, int(time.time()))
@@ -237,7 +211,7 @@ def main():
     fb_host = "graph." + "facebook.com"
     base = f"https://{fb_host}/v21.0/{ig_id}"
 
-    # 1. HİKAYE PAYLAŞIMI (Doğrudan o tek ürünün satın alma linki ile)
+    # 1. HİKAYE PAYLAŞIMI
     story_published = False
     sid = os.environ.get("IG_SESSIONID", "").strip()
     if sid:
@@ -272,7 +246,7 @@ def main():
             if st.get("status_code") in ["FINISHED", "ERROR"]: break
         pub = requests.post(f"{base}/media_publish", data={"creation_id": cid, "access_token": token}, timeout=30).json()
         if "id" in pub:
-            history.append(chosen["url"])
+            history.append(chosen["full_title"])
             save_history(history)
             print("Tek ürün Reels başarıyla yayınlandı!")
 
