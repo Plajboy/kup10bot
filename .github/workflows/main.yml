@@ -1,4 +1,4 @@
-name: Yeni Kup10 Bot
+name: Kup10 Bot V3
 on:
   schedule:
     - cron: '0 7-21 * * *'
@@ -20,7 +20,7 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           IG_USERNAME: ${{ secrets.IG_USERNAME }}
           IG_PASSWORD: ${{ secrets.IG_PASSWORD }}
-        run: python bot.py
+        run: python -u bot.py
       - run: |
           if [ -f history.json ]; then
             git config user.name "github-actions"
