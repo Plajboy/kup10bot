@@ -169,3 +169,19 @@ def main():
 
     # 2. Reels Paylaşımı (Linksiz, altında "Ürün linki hikayede!" yazar)
     cap = f"{chosen['caption']}\n\n🔗 Ürün linki hikayede!\n#tanıtım"
+        r_reel = requests.post(f"{base}/media", data={"media_type": "REELS", "video_url": r_url, "caption": cap, "share_to_feed": "true", "access_token": token}, timeout=30).json()
+    print("Reels konteyner:", r_reel)
+    if "id" in r_reel:
+        for _ in range(12):
+            time.sleep(5)
+            st = requests.get(f"https://{fb_host}/v21.0/{r_reel['id']}", params={"fields": "status_code", "access_token": token}, timeout=20).json()
+            if st.get("status_code") == "FINISHED": break
+        pub_rl = requests.post(f"{base}/media_publish", data={"creation_id": r_reel["id"], "access_token": token}, timeout=30).json()
+        print("Reels yayın:", pub_rl)
+        if "id" in pub_rl:
+            history.append(chosen["link"])
+            save_history(history)
+
+if __name__ == "__main__":
+    main()
+
