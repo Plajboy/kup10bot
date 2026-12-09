@@ -1,4 +1,4 @@
-name: Kup10 Bot V3
+name: Kup10 Bot V4
 on:
   schedule:
     - cron: '0 7-21 * * *'
