@@ -7,12 +7,12 @@ from google import genai
 HISTORY_FILE = "history.json"
 
 CATEGORIES = [
-    {"cat": "Elektronik", "en": "wireless headphones smartwatch"},
-    {"cat": "Erkek Giyim", "en": "mens winter jacket sneakers"},
-    {"cat": "Kadın Giyim", "en": "womens handbag boots"},
-    {"cat": "Ev & Temizlik", "en": "robot vacuum cleaner"},
-    {"cat": "Mutfak & Araç Gereç", "en": "espresso coffee machine"},
-    {"cat": "Kişisel Bakım", "en": "perfume bottle hair dryer"}
+    {"cat": "Elektronik", "en": "wireless headphones"},
+    {"cat": "Erkek Giyim", "en": "mens jacket"},
+    {"cat": "Kadın Giyim", "en": "womens handbag"},
+    {"cat": "Ev & Temizlik", "en": "vacuum cleaner"},
+    {"cat": "Mutfak & Araç Gereç", "en": "coffee machine"},
+    {"cat": "Ayakkabı", "en": "running shoes"}
 ]
 
 TARGET_STORES = ["Trendyol", "Hepsiburada", "Amazon TR", "n11", "Pazarama"]
@@ -25,37 +25,56 @@ def save_history(h):
 
 def make_store_product_link(store_name, product_title):
     q = requests.utils.quote(product_title[:45])
-    links = {
-        "Trendyol": f"https://trendyol.com{q}",
-        "Hepsiburada": f"https://hepsiburada.com{q}",
-        "Amazon TR": f"https://amazon.com.tr{q}",
-        "n11": f"https://n11.com{q}",
-        "Pazarama": f"https://pazarama.com{q}"
-    }
-    return links.get(store_name, f"https://trendyol.com{q}")
+    if store_name == "Trendyol":
+        return "https://trendyol.com" + "/sr?q=" + q
+    if store_name == "Hepsiburada":
+        return "https://hepsiburada.com" + "/ara?q=" + q
+    if store_name == "Amazon TR":
+        return "https://amazon.com.tr" + "/s?k=" + q
+    if store_name == "n11":
+        return "https://n11.com" + "/arama?q=" + q
+    return "https://pazarama.com" + "/arama?q=" + q
 
 def fetch_real_product_photo(en_kw):
-    headers = {"User-Agent": "Kup10IndirimBot/1.0 (https://instagram.com)"}
-    api_host = "commons." + "wikimedia.org"
-    for term in [en_kw, en_kw.split()[0]]:
-        try:
-            params = {
-                "action": "query", "generator": "search",
-                "gsrsearch": f"filetype:bitmap {term}", "gsrnamespace": "6",
-                "gsrlimit": "8", "prop": "imageinfo", "iiprop": "url", "iiurlwidth": "800", "format": "json"
-            }
-            res = requests.get(f"https://{api_host}/w/api.php", params=params, headers=headers, timeout=15).json()
-            pages = list(res.get("query", {}).get("pages", {}).values())
-            random.shuffle(pages)
-            for p in pages:
-                u = p.get("imageinfo", [{}])[0].get("thumburl", "")
-                if u and u.lower().endswith((".jpg", ".jpeg", ".png")):
-                    ir = requests.get(u, headers=headers, timeout=12)
-                    img = Image.open(BytesIO(ir.content)).convert("RGB")
-                    if img.width >= 200 and img.height >= 200:
-                        return img
-        except Exception:
-            continue
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+
+    # 1. Openverse Açık Görsel API (Anahtarsız, çok hızlı ve net ürün fotoğrafları)
+    try:
+        ov_host = "api." + "openverse.org"
+        r = requests.get(f"https://{ov_host}/v1/images/", params={"q": en_kw, "page_size": 8}, headers=headers, timeout=15).json()
+        results = r.get("results", [])
+        random.shuffle(results)
+        for item in results:
+            u = item.get("thumbnail") or item.get("url")
+            if u:
+                ir = requests.get(u, headers=headers, timeout=12)
+                img = Image.open(BytesIO(ir.content)).convert("RGB")
+                if img.width >= 150 and img.height >= 150:
+                    print("Openverse ürün görseli alındı!")
+                    return img
+    except Exception as e:
+        print("Openverse atlandı:", e)
+
+    # 2. Yedek: Wikimedia Commons
+    try:
+        wm_host = "commons." + "wikimedia.org"
+        params = {
+            "action": "query", "generator": "search",
+            "gsrsearch": f"filetype:bitmap {en_kw}", "gsrnamespace": "6",
+            "gsrlimit": "8", "prop": "imageinfo", "iiprop": "url", "iiurlwidth": "800", "format": "json"
+        }
+        res = requests.get(f"https://{wm_host}/w/api.php", params=params, headers=headers, timeout=15).json()
+        for p in res.get("query", {}).get("pages", {}).values():
+            u = p.get("imageinfo", [{}])[0].get("thumburl", "")
+            if u and u.lower().endswith((".jpg", ".jpeg", ".png")):
+                ir = requests.get(u, headers=headers, timeout=12)
+                img = Image.open(BytesIO(ir.content)).convert("RGB")
+                if img.width >= 150 and img.height >= 150:
+                    print("Wikimedia ürün görseli alındı!")
+                    return img
+    except Exception as e:
+        print("Wikimedia atlandı:", e)
+
     return None
 
 def get_best_product(history):
@@ -199,6 +218,8 @@ def main():
             story_published = True
         except Exception as e:
             print("SessionID uyarısı (Resmi API ile hikaye atılıyor):", e)
+    else:
+        print("UYARI: IG_SESSIONID boş olduğu için hikaye linksiz paylaşılıyor.")
 
     if not story_published:
         r_st = requests.post(f"{base}/media", data={"image_url": s_url, "media_type": "STORIES", "access_token": token}, timeout=30).json()
