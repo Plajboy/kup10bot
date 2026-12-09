@@ -100,18 +100,36 @@ def create_story_image(product):
     return "story.jpg"
 
 def upload_public_image(image_path):
+    # 1. Catbox.moe (Doğrudan .jpg linki verir, Instagram %100 kabul eder)
+    try:
+        with open(image_path, "rb") as f:
+            r = requests.post(
+                "https://catbox.moe",
+                data={"reqtype": "fileupload"},
+                files={"fileToUpload": ("story.jpg", f, "image/jpeg")},
+                timeout=30
+            )
+        if r.status_code == 200 and r.text.strip().startswith("http"):
+            return r.text.strip()
+    except Exception as e:
+        print("Catbox atlandı:", e)
+
+    # 2. Yedek: 0x0.st
     with open(image_path, "rb") as f:
-        r = requests.post("https://tmpfiles.org", files={"file": f}, timeout=30)
-    data = r.json()
-    raw_url = data["data"]["url"]
-    return raw_url.replace("tmpfiles.org/", "tmpfiles.org/dl/")
+        r = requests.post(
+            "https://0x0.st",
+            headers={"User-Agent": "kup10bot/1.0"},
+            files={"file": ("story.jpg", f, "image/jpeg")},
+            timeout=30
+        )
+    return r.text.strip()
 
 def publish_official_api(product, image_url):
     ig_user_id = os.environ["IG_USER_ID"].strip()
     token = os.environ["IG_ACCESS_TOKEN"].strip()
     base = f"https://facebook.com{ig_user_id}"
 
-    # 1. Resmi API ile Hikaye (Story) Oluştur ve Yayınla
+    # 1. Resmi API ile Hikaye (Story) Yayınla
     r_story = requests.post(f"{base}/media", data={
         "image_url": image_url,
         "media_type": "STORIES",
@@ -126,7 +144,7 @@ def publish_official_api(product, image_url):
         }, timeout=30).json()
         print("Hikaye yayın sonucu:", pub_story)
 
-    # 2. Resmi API ile Ana Sayfa Gönderisi (Feed Post) Yayınla
+    # 2. Resmi API ile Gönderi (Feed Post) Yayınla
     caption = f"{product['caption']}\n\n🔗 Fırsat Bağlantısı:\n{product['link']}"
     r_post = requests.post(f"{base}/media", data={
         "image_url": image_url,
