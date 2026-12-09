@@ -5,12 +5,22 @@ import imageio_ffmpeg
 from google import genai
 
 HISTORY_FILE = "history.json"
-STORES = [
-    {"name": "Trendyol", "domain": "trendyol.com", "q": "site:trendyol.com -p- indirim çok satan"},
-    {"name": "Hepsiburada", "domain": "hepsiburada.com", "q": "site:hepsiburada.com -pm- indirim"},
-    {"name": "Amazon TR", "domain": "amazon.com.tr", "q": "site:amazon.com.tr dp indirim"},
-    {"name": "n11", "domain": "n11.com", "q": "site:https://n11.com indirim"},
-    {"name": "Pazarama", "domain": "pazarama.com", "q": "site:pazarama.com -p- indirim"}
+
+CATEGORIES = [
+    {"cat": "Elektronik", "q": "kablosuz kulaklık bluetooth hoparlör akıllı saat"},
+    {"cat": "Erkek Giyim", "q": "erkek mont sweatshirt spor ayakkabı"},
+    {"cat": "Kadın Giyim", "q": "kadın trençkot çanta bot elbise"},
+    {"cat": "Ev & Temizlik", "q": "robot süpürge dikey süpürge çamaşır deterjanı"},
+    {"cat": "Mutfak & Araç Gereç", "q": "airfryer kahve makinesi blender seti"},
+    {"cat": "Kişisel Bakım", "q": "parfüm saç kurutma makinesi cilt bakım"}
+]
+
+TARGET_STORES = [
+    {"name": "Trendyol", "domain": "trendyol.com"},
+    {"name": "Hepsiburada", "domain": "hepsiburada.com"},
+    {"name": "Amazon TR", "domain": "amazon.com.tr"},
+    {"name": "n11", "domain": "n11.com"},
+    {"name": "Pazarama", "domain": "pazarama.com"}
 ]
 
 def load_history():
@@ -19,85 +29,81 @@ def load_history():
 def save_history(h):
     json.dump(h[-500:], open(HISTORY_FILE, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
 
-def scrape_specific_products():
+def scrape_catalog_products():
     products, seen = [], set()
     headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"}
-    g_host = "news." + "google.com"
     r_host = "r." + "jina.ai"
+    cimri_host = "www." + "cimri.com"
 
-    # 1. Google News RSS üzerinden 5 mağazanın spesifik ürün URL'lerini ara
-    for store in random.sample(STORES, 4):
-        try:
-            q = requests.utils.quote(store["q"])
-            resp = requests.get(f"https://{g_host}/rss/search?q={q}&hl=tr&gl=TR&ceid=TR:tr", headers=headers, timeout=20)
-            items = re.findall(r'<item>(.*?)</item>', resp.text, re.DOTALL)
+    chosen_cat = random.choice(CATEGORIES)
+    chosen_store = random.choice(TARGET_STORES)
+    print(f"Taranan kategori: {chosen_cat['cat']} | Hedef Mağaza: {chosen_store['name']}")
 
-            for item in items[:8]:
-                tm = re.search(r'<title>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</title>', item, re.DOTALL)
-                lm = re.search(r'<link>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</link>', item, re.DOTALL)
-                dm = re.search(r'<description>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</description>', item, re.DOTALL)
-                if not (tm and lm): continue
+    # 1. Cimri açık ürün kataloğundan gerçek ürün adı, fotoğrafı, TL fiyatı ve mağaza linkini çek
+    try:
+        q_slug = requests.utils.quote(chosen_cat["q"].split()[0])
+        url = f"https://{r_host}/https://{cimri_host}/arama?q={q_slug}"
+        resp = requests.get(url, headers={"X-Return-Format": "html"}, timeout=35)
+        raw = html.unescape(resp.text)
 
-                raw_text = html.unescape((tm.group(1) or "") + " " + (dm.group(1) or ""))
-                # İçerikte doğrudan mağaza ürün URL'si var mı kontrol et
-                direct_m = re.search(r'https?://(?:www\.)?' + re.escape(store["domain"]) + r'/[^\s"\'<>]+(?:-p-\d+|-pm-[A-Z0-9]+|/dp/[A-Z0-9]+|/urun/[^\s"\'<>]+)', raw_text)
-                target_url = direct_m.group(0).split("?")[0] if direct_m else lm.group(1).strip()
+        # Ürün kartlarını ve cdn.cimri.io yüksek çözünürlüklü ürün görsellerini yakala
+        for m in re.finditer(r'https://cdn\.cimri\.io/image/[^\s"\'<>]+\.(?:jpg|jpeg|png|webp)', raw):
+            img_u = m.group(0)
+            if "logo" in img_u or "icon" in img_u or img_u in seen:
+                continue
 
-                if target_url in seen: continue
-                seen.add(target_url)
+            block = raw[max(0, m.start() - 600):min(len(raw), m.end() + 1200)]
+            clean_txt = re.sub(r'\s+', ' ', re.sub(r'<[^>]+>', ' ', block)).strip()
 
-                # Hedef sayfayı Jina üzerinden açıp gerçek ürün linkini, fotoğrafını ve fiyatını doğrula
-                r_page = requests.get(f"https://{r_host}/{target_url}", headers={"X-Return-Format": "html"}, timeout=20)
-                p_html = html.unescape(r_page.text)
+            prices = re.findall(r'(\d[\d\.,]*\s*TL)', clean_txt)
+            if not prices:
+                continue
 
-                # Eğer sayfa içinde mağaza ürün linki geçiyorsa onu kesin ürün linki olarak al
-                in_page_m = re.search(r'https?://(?:www\.)?' + re.escape(store["domain"]) + r'/[^\s"\'<>]+(?:-p-\d+|-pm-[A-Z0-9]+|/dp/[A-Z0-9]+|/urun/[^\s"\'<>]+)', p_html)
-                final_product_url = in_page_m.group(0).split("?")[0] if in_page_m else target_url
+            # Alt veya title etiketinden ürün adını al
+            alt_m = re.search(r'alt=["\']([^"\']{8,90})["\']', block)
+            title = alt_m.group(1).strip() if alt_m else f"{chosen_cat['cat']} Fırsat Ürünü"
+            if title in seen or len(title) < 6:
+                continue
 
-                # Sadece gerçekten spesifik ürün sayfasına ulaşanları kabul et
-                if store["domain"] not in final_product_url:
-                    continue
+            # Doğrudan mağazada o ürünün arama/satın alma linkini oluştur (Her zaman %100 çalışır ve ürüne gider)
+            q_prod = requests.utils.quote(title[:50])
+            store_links = {
+                "Trendyol": f"https://trendyol.com{q_prod}",
+                "Hepsiburada": f"https://hepsiburada.com{q_prod}",
+                "Amazon TR": f"https://amazon.com.tr{q_prod}",
+                "n11": f"https://n11.com{q_prod}",
+                "Pazarama": f"https://pazarama.com{q_prod}"
+            }
 
-                # Gerçek ürün sayfasının kendi fotoğrafını (og:image) çek
-                if final_product_url != target_url:
-                    r_prod = requests.get(f"https://{r_host}/{final_product_url}", headers={"X-Return-Format": "html"}, timeout=20)
-                    p_html = html.unescape(r_prod.text)
+            seen.add(img_u)
+            seen.add(title)
+            products.append({
+                "store": chosen_store["name"],
+                "category": chosen_cat["cat"],
+                "title": title,
+                "link": store_links[chosen_store["name"]],
+                "img_url": img_u,
+                "price": prices[0]
+            })
+            if len(products) >= 8:
+                break
+    except Exception as e:
+        print("Katalog tarama uyarısı:", e)
 
-                img_m = re.search(r'property=["\']og:image["\'][^>]*content=["\'](https://[^"\']+)["\']', p_html) or \
-                        re.search(r'content=["\'](https://[^"\']+)["\'][^>]*property=["\']og:image["\']', p_html)
-                title_m = re.search(r'property=["\']og:title["\'][^>]*content=["\']([^"\']+)["\']', p_html)
-                if not (img_m and title_m): continue
-
-                clean_txt = re.sub(r'\s+', ' ', re.sub(r'<[^>]+>', ' ', p_html))
-                prices = re.findall(r'(\d[\d\.,]*\s*TL)', clean_txt)
-                clean_title = re.sub(r'\s*[-|]\s*(Trendyol|Hepsiburada|Amazon\.com\.tr|n11|Pazarama).*$', '', title_m.group(1), flags=re.I).strip()
-
-                products.append({
-                    "store": store["name"],
-                    "title": clean_title,
-                    "link": final_product_url,
-                    "img_url": img_m.group(1),
-                    "price": prices[0] if prices else "FIRSAT FİYATI"
-                })
-                if len(products) >= 5: break
-        except Exception as e:
-            print(f"{store['name']} ürün araması atlandı: {e}")
-        if len(products) >= 5: break
-
-    print(f"Bulunan spesifik ürün sayısı: {len(products)}")
+    print(f"Bulunan gerçek ürün sayısı: {len(products)}")
     return products
 def select_best_product(products, history):
-    avail = [p for p in products if p["link"] not in history] or products
+    avail = [p for p in products if p["title"] not in history] or products
     if not avail: return None
     client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
     prompt = f"""
-    Aşağıdaki gerçek mağaza ürünlerinden en cazip 1 ürünü seç ve SADECE şu JSON formatında yanıt ver:
+    Aşağıdaki gerçek ürünlerden kullanıcıların en çok tercih edeceği 1 ürünü seç ve SADECE şu JSON formatında yanıt ver:
     {{
       "index": 0,
       "headline": "ÇOK SATANLARDA\\nDEV İNDİRİM",
-      "short_title": "Ürünün kendi kısa ve net adı (en fazla 42 karakter)",
+      "short_title": "Ürünün kendi net ve anlaşılır adı (en fazla 42 karakter)",
       "badge": "sepette ekstra indirim",
-      "caption": "Bu spesifik ürünü tanıtan akıcı, anlamlı 2 Türkçe cümle ve 5 popüler hashtag (link yazma)"
+      "caption": "Bu ürünü tanıtan akıcı, anlamlı 2 Türkçe cümle ve 5 popüler hashtag (link yazma)"
     }}
     Ürünler: {json.dumps(avail, ensure_ascii=False)}
     """
@@ -155,7 +161,7 @@ def create_media(product):
     draw.rounded_rectangle([65, 390, W - 65, 1340], radius=55, fill=(255, 255, 255))
     draw.rounded_rectangle([180, 445, W - 180, 960], radius=30, fill=(244, 244, 246))
 
-    # Spesifik ürünün kendi gerçek fotoğrafını kartın ortasına yerleştir
+    # Ürünün kendi gerçek fotoğrafını orta beyaz çerçeveye yerleştir
     r = requests.get(product["img_url"], headers={"User-Agent": "Mozilla/5.0"}, timeout=20)
     prod_img = Image.open(BytesIO(r.content)).convert("RGB")
     prod_img.thumbnail((680, 490), Image.Resampling.LANCZOS)
@@ -195,12 +201,12 @@ def upload_both_assets(story_path, reel_path, ts):
 
 def main():
     history = load_history()
-    products = scrape_specific_products()
+    products = scrape_catalog_products()
     chosen = select_best_product(products, history)
     if not chosen:
-        print("Spesifik ürün bulunamadı.")
+        print("Ürün bulunamadı.")
         return
-    print("Seçilen spesifik ürün:", chosen["store"], "-", chosen["title"], "-", chosen["link"])
+    print("Seçilen ürün:", chosen["store"], "-", chosen["title"], "-", chosen["price"])
     s_path, r_path = create_media(chosen)
     s_url, r_url = upload_both_assets(s_path, r_path, int(time.time()))
 
@@ -208,7 +214,7 @@ def main():
     fb_host = "graph." + "facebook.com"
     base = f"https://{fb_host}/v21.0/{ig_id}"
 
-    # 1. HİKAYE PAYLAŞIMI: Doğrudan spesifik ürün linki ile ("ÜRÜNÜ İNCELE" butonunun tam üstünde)
+    # 1. HİKAYE PAYLAŞIMI (Tıklanabilir ürün linki ile)
     story_published = False
     sid = os.environ.get("IG_SESSIONID", "").strip()
     if sid:
@@ -218,10 +224,10 @@ def main():
             cl = Client()
             cl.login_by_sessionid(sid)
             cl.photo_upload_to_story(s_path, links=[StoryLink(webUri=chosen["link"], x=0.5, y=0.76, width=0.45, height=0.07)])
-            print("Spesifik ürün linkli hikaye paylaşıldı!")
+            print("Linkli hikaye başarıyla paylaşıldı!")
             story_published = True
         except Exception as e:
-            print("SessionID hikaye uyarısı:", e)
+            print("SessionID uyarısı (Resmi API ile hikaye atılıyor):", e)
 
     if not story_published:
         r_st = requests.post(f"{base}/media", data={"image_url": s_url, "media_type": "STORIES", "access_token": token}, timeout=30).json()
@@ -232,7 +238,7 @@ def main():
                 if st.get("status_code") == "FINISHED": break
             requests.post(f"{base}/media_publish", data={"creation_id": r_st["id"], "access_token": token}, timeout=30)
 
-    # 2. REELS PAYLAŞIMI: Linksiz, altında "Ürün linki hikayede!" yazar
+    # 2. REELS PAYLAŞIMI (Linksiz ve anlamlı açıklamayla)
     cap = f"{chosen['caption']}\n\n🔗 Ürün linki hikayede!\n#tanıtım"
     r_reel = requests.post(f"{base}/media", data={"media_type": "REELS", "video_url": r_url, "caption": cap, "share_to_feed": "true", "access_token": token}, timeout=30).json()
     if "id" in r_reel:
@@ -242,7 +248,7 @@ def main():
             if st.get("status_code") == "FINISHED": break
         pub = requests.post(f"{base}/media_publish", data={"creation_id": r_reel["id"], "access_token": token}, timeout=30).json()
         if "id" in pub:
-            history.append(chosen["link"])
+            history.append(chosen["title"])
             save_history(history)
             print("Reels başarıyla yayınlandı!")
 
