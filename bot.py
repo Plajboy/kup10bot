@@ -1,4 +1,4 @@
-import os, re, html, json, time, random, requests
+import os, re, html, json, time, base64, random, requests
 from PIL import Image, ImageDraw, ImageFont
 from google import genai
 
@@ -99,35 +99,45 @@ def create_story_image(product):
     bg.save("story.jpg", quality=95)
     return "story.jpg"
 
-def upload_public_image(image_path):
-    # 1. Catbox.moe (Doğrudan .jpg linki verir, Instagram %100 kabul eder)
-    try:
-        with open(image_path, "rb") as f:
-            r = requests.post(
-                "https://catbox.moe",
-                data={"reqtype": "fileupload"},
-                files={"fileToUpload": ("story.jpg", f, "image/jpeg")},
-                timeout=30
-            )
-        if r.status_code == 200 and r.text.strip().startswith("http"):
-            return r.text.strip()
-    except Exception as e:
-        print("Catbox atlandı:", e)
+def upload_to_github_release(image_path):
+    # Görseli doğrudan kendi GitHub depona Release varlığı olarak yükler (Sınırsız & Ücretsiz)
+    repo = os.environ["GITHUB_REPOSITORY"]
+    gh_token = os.environ["GITHUB_TOKEN"]
+    api_host = "api." + "github.com"
+    headers = {
+        "Authorization": f"Bearer {gh_token}",
+        "Accept": "application/vnd.github+json"
+    }
 
-    # 2. Yedek: 0x0.st
+    # Önce varsa eski media-host release'ini sil
+    r_old = requests.get(f"https://{api_host}/repos/{repo}/releases/tags/media-host", headers=headers, timeout=20)
+    if r_old.status_code == 200:
+        rel_id = r_old.json()["id"]
+        requests.delete(f"https://{api_host}/repos/{repo}/releases/{rel_id}", headers=headers, timeout=20)
+
+    # Yeni release oluştur ve görseli yükle
+    r_rel = requests.post(
+        f"https://{api_host}/repos/{repo}/releases",
+        headers=headers,
+        json={"tag_name": "media-host", "name": "Media Host", "draft": False, "prerelease": False},
+        timeout=20
+    ).json()
+
+    upload_url = r_rel["upload_url"].split("{")[0]
     with open(image_path, "rb") as f:
-        r = requests.post(
-            "https://0x0.st",
-            headers={"User-Agent": "kup10bot/1.0"},
-            files={"file": ("story.jpg", f, "image/jpeg")},
+        r_up = requests.post(
+            f"{upload_url}?name=story_{int(time.time())}.jpg",
+            headers={"Authorization": f"Bearer {gh_token}", "Content-Type": "image/jpeg"},
+            data=f.read(),
             timeout=30
-        )
-    return r.text.strip()
+        ).json()
+    return r_up["browser_download_url"]
 
 def publish_official_api(product, image_url):
     ig_user_id = os.environ["IG_USER_ID"].strip()
     token = os.environ["IG_ACCESS_TOKEN"].strip()
-    base = f"https://facebook.com{ig_user_id}"
+    fb_host = "graph." + "facebook.com"
+    base = f"https://{fb_host}/v21.0/{ig_user_id}"
 
     # 1. Resmi API ile Hikaye (Story) Yayınla
     r_story = requests.post(f"{base}/media", data={
@@ -144,7 +154,7 @@ def publish_official_api(product, image_url):
         }, timeout=30).json()
         print("Hikaye yayın sonucu:", pub_story)
 
-    # 2. Resmi API ile Gönderi (Feed Post) Yayınla
+    # 2. Resmi API ile Ana Sayfa Gönderisi (Feed Post) Yayınla
     caption = f"{product['caption']}\n\n🔗 Fırsat Bağlantısı:\n{product['link']}"
     r_post = requests.post(f"{base}/media", data={
         "image_url": image_url,
@@ -170,7 +180,7 @@ def main():
     if not chosen: return
     print("Seçilen fırsat:", chosen["title"])
     img_path = create_story_image(chosen)
-    public_url = upload_public_image(img_path)
+    public_url = upload_to_github_release(img_path)
     print("Görsel hazır:", public_url)
 
     if publish_official_api(chosen, public_url):
