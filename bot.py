@@ -2,8 +2,7 @@ import os, re, html, json, time, random, subprocess, requests
 from PIL import Image, ImageDraw, ImageFont
 import imageio_ffmpeg
 from google import genai
-from instagrapi import Client
-from instagrapi.types import StoryLink
+from playwright.sync_api import sync_playwright
 
 HISTORY_FILE = "history.json"
 
@@ -122,6 +121,79 @@ def create_media(product):
     subprocess.run([ffmpeg_exe, "-y", "-loop", "1", "-i", "story.jpg", "-c:v", "libx264", "-t", "7", "-pix_fmt", "yuv420p", "reel.mp4"], check=True)
     return "story.jpg", "reel.mp4"
 
+def publish_via_browser(product, reel_path):
+    username = os.environ["IG_USERNAME"]
+    password = os.environ["IG_PASSWORD"]
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        context = browser.new_context(
+            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            viewport={"width": 1280, "height": 900},
+            locale="tr-TR"
+        )
+        page = context.new_page()
+        page.goto("https://instagram.com", timeout=60000)
+        page.wait_for_timeout(4000)
+
+        # Çerez uyarısı çıkarsa kabul et
+        try:
+            page.locator("button:has-text('Allow'), button:has-text('İzin ver'), button:has-text('Kabul')").first.click(timeout=3000)
+        except Exception:
+            pass
+
+        page.fill("input[name='username']", username)
+        page.fill("input[name='password']", password)
+        page.click("button[type='submit']")
+        page.wait_for_timeout(8000)
+
+        print("Giriş sonrası sayfa başlığı:", page.title())
+        print("Giriş sonrası adres:", page.url)
+
+        if "login" in page.url or "challenge" in page.url:
+            print("UYARI: Instagram giriş onayı veya doğrulama ekranı çıktı:", page.url)
+            browser.close()
+            return False
+
+        # Yeni gönderi / Reels paylaşım penceresini aç
+        page.goto("https://instagram.com", timeout=60000)
+        page.wait_for_timeout(5000)
+
+        # Bildirim penceresini kapat
+        try:
+            page.locator("button:has-text('Not Now'), button:has-text('Şimdi Değil')").first.click(timeout=3000)
+        except Exception:
+            pass
+
+        # Oluştur (+) butonuna tıkla ve dosyayı yükle
+        with page.expect_file_chooser(timeout=15000) as fc_info:
+            page.locator("svg[aria-label='New post'], svg[aria-label='Yeni gönderi']").first.click()
+            page.wait_for_timeout(2000)
+            try:
+                page.locator("button:has-text('Select from computer'), button:has-text('Bilgisayardan seç')").first.click(timeout=3000)
+            except Exception:
+                pass
+        file_chooser = fc_info.value
+        file_chooser.set_files(reel_path)
+        page.wait_for_timeout(5000)
+
+        # İleri -> İleri -> Açıklama yaz -> Paylaş
+        for _ in range(2):
+            try:
+                page.locator("div[role='button']:has-text('Next'), div[role='button']:has-text('İleri')").first.click(timeout=5000)
+                page.wait_for_timeout(3000)
+            except Exception:
+                pass
+
+        caption_text = f"{product['caption']}\n\n🔗 Bağlantı:\n{product['link']}"
+        page.locator("div[aria-label='Write a caption...'], div[aria-label='Açıklama yaz...']").first.fill(caption_text)
+        page.wait_for_timeout(2000)
+        page.locator("div[role='button']:has-text('Share'), div[role='button']:has-text('Paylaş')").first.click(timeout=5000)
+        page.wait_for_timeout(12000)
+        print("Reels paylaşımı tamamlandı!")
+        browser.close()
+        return True
+
 def main():
     history = load_history()
     products = scrape_products()
@@ -131,21 +203,12 @@ def main():
     chosen = select_best_product(products, history)
     if not chosen: return
     print("Seçilen fırsat:", chosen["title"])
-    story_path, reel_path = create_media(chosen)
-    print("Görsel ve Reels oluşturuldu!")
+    _, reel_path = create_media(chosen)
+    print("Reels videosu oluşturuldu!")
 
-    cl = Client()
-    cl.delay_range = [3, 6]
-    cl.login_by_sessionid(os.environ["IG_SESSIONID"])
-    print("Instagram oturum girişi başarılı!")
-
-    cl.photo_upload_to_story(story_path, links=[StoryLink(webUri=chosen["link"], x=0.5, y=0.88, width=0.6, height=0.08)])
-    print("Hikaye paylaşıldı!")
-    time.sleep(5)
-    cl.clip_upload(reel_path, caption=f"{chosen['caption']}\n\n🔗 Bağlantı:\n{chosen['link']}")
-    print("Reels paylaşıldı!")
-    history.append(chosen["link"])
-    save_history(history)
+    if publish_via_browser(chosen, reel_path):
+        history.append(chosen["link"])
+        save_history(history)
 
 if __name__ == "__main__":
     main()
