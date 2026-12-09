@@ -26,44 +26,38 @@ def scrape_products():
     resp = requests.get(TARGET_URL, headers=headers, timeout=60)
     text = resp.text
     print(f"Çekilen sayfa uzunluğu: {len(text)} karakter")
+    print("--- ÖRNEK METİN BAŞLANGICI ---")
+    print(text[2000:3500])
+    print("--- ÖRNEK METİN BİTİŞİ ---")
 
-    # Tüm ürün linklerini (-p- içeren) bul
-    raw_links = re.findall(r'\((https?://[^\s\)]*-p-\d+[^\s\)]*)\)', text)
+    # Hem trendyol hem dsmcdn geçen tüm linkleri ve görselleri esnek yakala
     products = []
     seen = set()
 
-    for link in raw_links:
-        clean_link = link.split("?")[0]
-        if clean_link in seen:
+    # Tüm https linklerini tara
+    for match in re.finditer(r'https?://[^\s\)\"\'\>]+-p-\d+[^\s\)\"\'\>]*', text):
+        clean_link = match.group(0).split("?")[0].rstrip(".,;]")
+        if clean_link in seen or "trendyol.com" not in clean_link:
             continue
 
-        idx = text.find(link)
-        # Linkin etrafındaki 800 karakterlik bloktan görsel, başlık ve fiyat çıkar
-        block = text[max(0, idx - 500):min(len(text), idx + 500)]
-        
-        imgs = re.findall(r'https?://[^\s\)]+\.(?:jpg|jpeg|png|webp)', block)
-        valid_imgs = [i for i in imgs if "dsmcdn" in i or "trendyol" in i]
+        start = max(0, match.start() - 600)
+        end = min(len(text), match.end() + 600)
+        block = text[start:end]
+
+        imgs = re.findall(r'https?://[^\s\)\"\'\>]+\.(?:jpg|jpeg|png|webp)', block)
+        valid_imgs = [i for i in imgs if "dsmcdn" in i or "ty" in i]
         if not valid_imgs:
             continue
 
         prices = re.findall(r'(\d[\d\.,]*\s*TL)', block)
-        if not prices:
-            continue
-
-        # URL'den temiz ürün adı oluştur veya alt metinden al
-        alt_match = re.search(r'!\[([^\]]{5,100})\]', block)
-        if alt_match and "logo" not in alt_match.group(1).lower():
-            title = alt_match.group(1).strip()
-        else:
-            slug = clean_link.split("/")[-1].split("-p-")[0].replace("-", " ").title()
-            title = slug
+        slug = clean_link.split("/")[-1].split("-p-")[0].replace("-", " ").title()
 
         seen.add(clean_link)
         products.append({
-            "title": title,
+            "title": slug if len(slug) > 4 else "Trendyol Fırsat Ürünü",
             "link": clean_link,
             "img_url": valid_imgs[0],
-            "price": prices[-1],
+            "price": prices[-1] if prices else "İndirimli Fiyat",
             "old_price": prices[0] if len(prices) > 1 and prices[0] != prices[-1] else ""
         })
         if len(products) >= 20:
