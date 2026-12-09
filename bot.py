@@ -126,48 +126,53 @@ def publish_via_browser(product, reel_path):
     password = os.environ["IG_PASSWORD"]
 
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
+        browser = p.chromium.launch(headless=True, args=["--disable-blink-features=AutomationControlled"])
         context = browser.new_context(
             user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
             viewport={"width": 1280, "height": 900},
             locale="tr-TR"
         )
         page = context.new_page()
+        page.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined})")
         page.goto("https://instagram.com", timeout=60000)
-        page.wait_for_timeout(4000)
+        page.wait_for_timeout(5000)
+        print("Açılış sayfası:", page.title(), page.url)
 
         # Çerez uyarısı çıkarsa kabul et
-        try:
-            page.locator("button:has-text('Allow'), button:has-text('İzin ver'), button:has-text('Kabul')").first.click(timeout=3000)
-        except Exception:
-            pass
+        for btn_text in ["Allow all cookies", "Tüm çerezlere izin ver", "İzin ver", "Kabul et", "Accept"]:
+            try:
+                page.locator(f"button:has-text('{btn_text}')").first.click(timeout=1500)
+                page.wait_for_timeout(2000)
+            except Exception:
+                pass
 
-        page.fill("input[name='username']", username)
-        page.fill("input[name='password']", password)
-        page.click("button[type='submit']")
+        # Kullanıcı adı ve şifre kutularını esnek yakala
+        user_input = page.locator("input[name='username'], input[type='text'], input[aria-label*='Telefon'], input[aria-label*='Phone']").first
+        pass_input = page.locator("input[name='password'], input[type='password']").first
+
+        user_input.fill(username, timeout=15000)
+        pass_input.fill(password, timeout=15000)
+        pass_input.press("Enter")
         page.wait_for_timeout(8000)
 
-        print("Giriş sonrası sayfa başlığı:", page.title())
-        print("Giriş sonrası adres:", page.url)
+        print("Giriş sonrası sayfa:", page.title(), page.url)
 
-        if "login" in page.url or "challenge" in page.url:
+        if "login" in page.url or "challenge" in page.url or "two_factor" in page.url:
             print("UYARI: Instagram giriş onayı veya doğrulama ekranı çıktı:", page.url)
             browser.close()
             return False
 
-        # Yeni gönderi / Reels paylaşım penceresini aç
-        page.goto("https://instagram.com", timeout=60000)
-        page.wait_for_timeout(5000)
-
-        # Bildirim penceresini kapat
-        try:
-            page.locator("button:has-text('Not Now'), button:has-text('Şimdi Değil')").first.click(timeout=3000)
-        except Exception:
-            pass
+        # Bildirim / Bilgileri kaydet pencerelerini kapat
+        for btn_text in ["Not Now", "Şimdi Değil", "Save Info", "Bilgileri Kaydet"]:
+            try:
+                page.locator(f"button:has-text('{btn_text}')").first.click(timeout=2000)
+                page.wait_for_timeout(1500)
+            except Exception:
+                pass
 
         # Oluştur (+) butonuna tıkla ve dosyayı yükle
         with page.expect_file_chooser(timeout=15000) as fc_info:
-            page.locator("svg[aria-label='New post'], svg[aria-label='Yeni gönderi']").first.click()
+            page.locator("svg[aria-label='New post'], svg[aria-label='Yeni gönderi'], span:has-text('Create'), span:has-text('Oluştur')").first.click()
             page.wait_for_timeout(2000)
             try:
                 page.locator("button:has-text('Select from computer'), button:has-text('Bilgisayardan seç')").first.click(timeout=3000)
