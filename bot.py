@@ -1,8 +1,17 @@
-import os, re, html, json, time, base64, random, requests
+import os, re, html, json, time, random, subprocess, requests
 from PIL import Image, ImageDraw, ImageFont
+import imageio_ffmpeg
 from google import genai
 
 HISTORY_FILE = "history.json"
+
+STORES = [
+    {"name": "Trendyol", "query": "Trendyol çok satanlar indirim kupon kodu TL"},
+    {"name": "Amazon TR", "query": "Amazon Türkiye çok satanlar indirim fırsatı TL"},
+    {"name": "Hepsiburada", "query": "Hepsiburada çok satanlar sepette indirim kupon TL"},
+    {"name": "n11", "query": "n11 çok satanlar indirim kupon kodu TL"},
+    {"name": "Pazarama", "query": "Pazarama indirim kupon kodu fırsatı TL"}
+]
 
 def load_history():
     if os.path.exists(HISTORY_FILE):
@@ -20,87 +29,173 @@ def scrape_products():
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     }
+
+    selected_stores = random.sample(STORES, 3)
     g_host = "news." + "google.com"
-    rss_sources = [
-        f"https://{g_host}/rss/search?q=trendyol+indirim+kampanya&hl=tr&gl=TR&ceid=TR:tr",
-        f"https://{g_host}/rss/search?q=amazon+indirim+firsati+TL&hl=tr&gl=TR&ceid=TR:tr",
-        f"https://{g_host}/rss/search?q=hepsiburada+indirim+firsat&hl=tr&gl=TR&ceid=TR:tr"
-    ]
-    for rss_url in rss_sources:
+
+    for store in selected_stores:
         try:
+            q = requests.utils.quote(store["query"])
+            rss_url = f"https://{g_host}/rss/search?q={q}&hl=tr&gl=TR&ceid=TR:tr"
             resp = requests.get(rss_url, headers=headers, timeout=25)
             items = re.findall(r'<item>(.*?)</item>', resp.text, re.DOTALL)
-            for item in items[:15]:
+
+            for item in items[:10]:
                 title_m = re.search(r'<title>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</title>', item, re.DOTALL)
                 link_m = re.search(r'<link>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</link>', item, re.DOTALL)
                 if not (title_m and link_m): continue
-                title = html.unescape(title_m.group(1)).split(" - ")[0].strip()
+
+                raw_title = html.unescape(title_m.group(1)).split(" - ")[0].strip()
                 link = link_m.group(1).strip()
-                if link in seen or len(title) < 10: continue
+                if link in seen or len(raw_title) < 10: continue
                 seen.add(link)
+
+                prices = re.findall(r'(\d[\d\.,]*\s*TL)', raw_title)
+                price = prices[0] if prices else "GÜNÜN FIRSATI"
+                old_price = prices[1] if len(prices) > 1 else ""
+
                 products.append({
-                    "title": title,
+                    "store": store["name"],
+                    "title": raw_title,
                     "link": link,
-                    "price": "GÜNÜN FIRSATI",
-                    "discount": random.choice(["%50 İNDİRİM", "%60 FIRSAT", "SÜPER FİYAT", "KAMPANYA"])
+                    "price": price,
+                    "old_price": old_price
                 })
-                if len(products) >= 10: break
+                if len(products) >= 12:
+                    break
         except Exception as e:
-            print(f"Kaynak hatası: {e}")
-        if len(products) >= 10: break
-    print(f"Hazırlanan indirim fırsatı: {len(products)}")
+            print(f"{store['name']} tarama atlandı: {e}")
+
+    print(f"Hazırlanan fırsat sayısı: {len(products)}")
     return products
 
 def select_best_product(products, history):
     available = [p for p in products if p["link"] not in history]
     if not available: available = products
     if not available: return None
+
     client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
-    prompt = f'Aşağıdaki listeden alışveriş/indirimle en ilgili 1 fırsatı seç ve SADECE JSON dön: {{"index": 0, "badge": "SÜPER FIRSAT", "caption": "2 cümle heyecanlı Instagram açıklaması ve 5 Türkçe hashtag"}} Liste: {json.dumps(available, ensure_ascii=False)}'
+    prompt = f"""
+    Aşağıdaki listeden kullanıcıların en çok tercih ettiği, yüksek indirimli veya kupon kodu avantajı sunan 1 fırsatı seç ve SADECE şu JSON formatında yanıt ver:
+    {{
+      "index": 0,
+      "headline": "ÜST BÜYÜK MANŞET (EN FAZLA 2 SATIR, BÜYÜK HARF, ÖR: ÇOK SATANLARDA\\nDEV İNDİRİM)",
+      "short_title": "Ürün veya kampanya kısa adı (en fazla 45 karakter)",
+      "badge": "kupon fırsatı veya sepette ekstra indirim",
+      "caption": "Reels için dikkat çekici 2 cümlelik açıklama ve 5 Türkçe hashtag (link ekleme)"
+    }}
+    Liste: {json.dumps(available, ensure_ascii=False)}
+    """
     try:
         res = client.models.generate_content(model="gemini-2.5-flash", contents=prompt)
         data = json.loads(res.text.strip().replace("```json", "").replace("```", "").strip())
         chosen = available[int(data["index"])]
-        chosen["badge"] = data.get("badge", "SÜPER FIRSAT")
-        chosen["caption"] = data.get("caption", f"{chosen['title']}! #indirim #fırsat")
+        chosen["headline"] = data.get("headline", "ÇOK SATANLARDA\nDEV İNDİRİM")
+        chosen["short_title"] = data.get("short_title", chosen["title"][:45])
+        chosen["badge"] = data.get("badge", "kupon & sepet indirimi")
+        chosen["caption"] = data.get("caption", f"🔥 {chosen['title']}\n\n#indirim #kupon #fırsat #kup10indirim")
         return chosen
     except Exception:
         chosen = random.choice(available)
-        chosen["badge"] = "SÜPER FIRSAT"
-        chosen["caption"] = f"🔥 {chosen['title']}\n\n#indirim #fırsat #kup10indirim #kampanya"
+        chosen["headline"] = "ÇOK SATANLARDA\nDEV İNDİRİM"
+        chosen["short_title"] = chosen["title"][:45]
+        chosen["badge"] = "kupon & sepet indirimi"
+        chosen["caption"] = f"🔥 {chosen['title']}\n\n#indirim #kupon #fırsat #kup10indirim"
         return chosen
 
-def create_story_image(product):
-    W, H = 1080, 1920
-    bg = Image.new("RGB", (W, H), (18, 18, 24))
-    draw = ImageDraw.Draw(bg)
-    draw.rectangle([0, 0, W, 170], fill=(255, 87, 34))
-    draw.rectangle([60, 230, W - 60, 1680], fill=(255, 255, 255), outline=(255, 87, 34), width=10)
-    draw.ellipse([290, 320, 790, 820], fill=(255, 87, 34), outline=(255, 193, 7), width=12)
-    try:
-        fh = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 52)
-        f_big = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 72)
-        ft = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 44)
-        fp = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 64)
-    except Exception:
-        fh = f_big = ft = fp = ImageFont.load_default()
-    draw.text((W // 2, 85), f"KUP10 İNDİRİM | {product['badge']}", fill=(255, 255, 255), font=fh, anchor="mm")
-    draw.text((W // 2, 570), product["discount"], fill=(255, 255, 255), font=f_big, anchor="mm")
-    words = product["title"].split()
-    lines = [" ".join(words[:4]), " ".join(words[4:8]), " ".join(words[8:12])]
-    y_pos = 960
-    for line in lines:
-        if line:
-            draw.text((W // 2, y_pos), line, fill=(20, 20, 20), font=ft, anchor="mm")
-            y_pos += 70
-    draw.rectangle([150, 1440, W - 150, 1590], fill=(255, 87, 34))
-    draw.text((W // 2, 1515), product["price"], fill=(255, 255, 255), font=fp, anchor="mm")
-    draw.text((W // 2, 1790), "DETAYLAR PROFİLDEKİ LİNKTE", fill=(255, 255, 255), font=ft, anchor="mm")
-    bg.save("story.jpg", quality=95)
-    return "story.jpg"
+def create_gradient_bg(W, H):
+    base = Image.new("RGB", (W, H), (255, 138, 30))
+    top_color = (255, 148, 26)
+    mid_color = (252, 82, 48)
+    bot_color = (229, 36, 53)
+    draw = ImageDraw.Draw(base)
+    for y in range(H):
+        if y < H // 2:
+            ratio = y / (H / 2)
+            r = int(top_color[0] + (mid_color[0] - top_color[0]) * ratio)
+            g = int(top_color[1] + (mid_color[1] - top_color[1]) * ratio)
+            b = int(top_color[2] + (mid_color[2] - top_color[2]) * ratio)
+        else:
+            ratio = (y - H / 2) / (H / 2)
+            r = int(mid_color[0] + (bot_color[0] - mid_color[0]) * ratio)
+            g = int(mid_color[1] + (bot_color[1] - mid_color[1]) * ratio)
+            b = int(mid_color[2] + (bot_color[2] - mid_color[2]) * ratio)
+        draw.line([(0, y), (W, y)], fill=(r, g, b))
+    return base
 
-def upload_to_github_release(image_path):
-    # Görseli doğrudan kendi GitHub depona Release varlığı olarak yükler (Sınırsız & Ücretsiz)
+def create_media(product):
+    W, H = 1080, 1920
+    bg = create_gradient_bg(W, H)
+    draw = ImageDraw.Draw(bg)
+
+    try:
+        f_pill = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 34)
+        f_head = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 62)
+        f_title = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 44)
+        f_price = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 72)
+        f_badge = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 34)
+        f_btn = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 40)
+        f_tag = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 36)
+    except Exception:
+        f_pill = f_head = f_title = f_price = f_badge = f_btn = f_tag = ImageFont.load_default()
+
+    # Sol üst "kup10 indirim" rozeti
+    draw.rounded_rectangle([65, 65, 395, 145], radius=40, fill=(214, 72, 24))
+    draw.text((230, 105), "kup10 indirim", fill=(255, 255, 255), font=f_pill, anchor="mm")
+
+    # Sağ üst mağaza rozeti
+    draw.rounded_rectangle([740, 65, 1015, 145], radius=40, fill=(255, 255, 255))
+    draw.text((877, 105), product["store"], fill=(242, 101, 34), font=f_pill, anchor="mm")
+
+    # Üst manşet yazısı
+    head_lines = product["headline"].split("\n")
+    hy = 235
+    for line in head_lines[:2]:
+        draw.text((W // 2, hy), line.upper(), fill=(255, 255, 255), font=f_head, anchor="mm")
+        hy += 75
+
+    # Ortadaki yuvarlatılmış beyaz ana kart
+    draw.rounded_rectangle([65, 390, W - 65, 1340], radius=55, fill=(255, 255, 255))
+
+    # Kart içi ürün/kampanya görsel alanı
+    draw.rounded_rectangle([180, 445, W - 180, 960], radius=30, fill=(244, 244, 246))
+    draw.text((W // 2, 700), product["store"].upper(), fill=(230, 75, 45), font=f_price, anchor="mm")
+
+    # Ürün başlığı (2 satır)
+    words = product["short_title"].split()
+    t1 = " ".join(words[:4])
+    t2 = " ".join(words[4:8])
+    draw.text((W // 2, 1020), t1, fill=(30, 30, 35), font=f_title, anchor="mm")
+    if t2:
+        draw.text((W // 2, 1075), t2, fill=(30, 30, 35), font=f_title, anchor="mm")
+
+    # Fiyat alanı
+    draw.text((W // 2, 1170), product["price"], fill=(232, 68, 42), font=f_price, anchor="mm")
+
+    # Alt turuncu-krem hap rozet
+    draw.rounded_rectangle([250, 1235, W - 250, 1300], radius=32, fill=(253, 237, 232))
+    draw.text((W // 2, 1267), product["badge"], fill=(216, 67, 21), font=f_badge, anchor="mm")
+
+    # "ÜRÜNÜ İNCELE" koyu buton
+    draw.rounded_rectangle([300, 1400, W - 300, 1505], radius=52, fill=(32, 24, 24))
+    draw.text((W // 2, 1452), "ÜRÜNÜ İNCELE", fill=(255, 255, 255), font=f_btn, anchor="mm")
+
+    # En altta bir tık büyütülmüş #tanıtım etiketi
+    draw.text((W // 2, 1825), "#tanıtım", fill=(255, 255, 255), font=f_tag, anchor="mm")
+
+    story_path = "story.jpg"
+    bg.save(story_path, quality=95)
+
+    reel_path = "reel.mp4"
+    ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+    subprocess.run([
+        ffmpeg_exe, "-y", "-loop", "1", "-i", story_path,
+        "-c:v", "libx264", "-t", "7", "-pix_fmt", "yuv420p", reel_path
+    ], check=True)
+
+    return story_path, reel_path
+
+def upload_to_github_release(file_path, file_name, content_type):
     repo = os.environ["GITHUB_REPOSITORY"]
     gh_token = os.environ["GITHUB_TOKEN"]
     api_host = "api." + "github.com"
@@ -109,13 +204,11 @@ def upload_to_github_release(image_path):
         "Accept": "application/vnd.github+json"
     }
 
-    # Önce varsa eski media-host release'ini sil
     r_old = requests.get(f"https://{api_host}/repos/{repo}/releases/tags/media-host", headers=headers, timeout=20)
     if r_old.status_code == 200:
         rel_id = r_old.json()["id"]
         requests.delete(f"https://{api_host}/repos/{repo}/releases/{rel_id}", headers=headers, timeout=20)
 
-    # Yeni release oluştur ve görseli yükle
     r_rel = requests.post(
         f"https://{api_host}/repos/{repo}/releases",
         headers=headers,
@@ -124,69 +217,14 @@ def upload_to_github_release(image_path):
     ).json()
 
     upload_url = r_rel["upload_url"].split("{")[0]
-    with open(image_path, "rb") as f:
+    with open(file_path, "rb") as f:
         r_up = requests.post(
-            f"{upload_url}?name=story_{int(time.time())}.jpg",
-            headers={"Authorization": f"Bearer {gh_token}", "Content-Type": "image/jpeg"},
+            f"{upload_url}?name={file_name}",
+            headers={"Authorization": f"Bearer {gh_token}", "Content-Type": content_type},
             data=f.read(),
-            timeout=30
+            timeout=60
         ).json()
     return r_up["browser_download_url"]
 
-def publish_official_api(product, image_url):
+def publish_reels_and_story(product, story_url, reel_url):
     ig_user_id = os.environ["IG_USER_ID"].strip()
-    token = os.environ["IG_ACCESS_TOKEN"].strip()
-    fb_host = "graph." + "facebook.com"
-    base = f"https://{fb_host}/v21.0/{ig_user_id}"
-
-    # 1. Resmi API ile Hikaye (Story) Yayınla
-    r_story = requests.post(f"{base}/media", data={
-        "image_url": image_url,
-        "media_type": "STORIES",
-        "access_token": token
-    }, timeout=30).json()
-    print("Story konteyner:", r_story)
-    if "id" in r_story:
-        time.sleep(5)
-        pub_story = requests.post(f"{base}/media_publish", data={
-            "creation_id": r_story["id"],
-            "access_token": token
-        }, timeout=30).json()
-        print("Hikaye yayın sonucu:", pub_story)
-
-    # 2. Resmi API ile Ana Sayfa Gönderisi (Feed Post) Yayınla
-    caption = f"{product['caption']}\n\n🔗 Fırsat Bağlantısı:\n{product['link']}"
-    r_post = requests.post(f"{base}/media", data={
-        "image_url": image_url,
-        "caption": caption,
-        "access_token": token
-    }, timeout=30).json()
-    print("Gönderi konteyner:", r_post)
-    if "id" in r_post:
-        time.sleep(5)
-        pub_post = requests.post(f"{base}/media_publish", data={
-            "creation_id": r_post["id"],
-            "access_token": token
-        }, timeout=30).json()
-        print("Gönderi yayın sonucu:", pub_post)
-        return "id" in pub_post
-    return False
-
-def main():
-    history = load_history()
-    products = scrape_products()
-    if not products: return
-    chosen = select_best_product(products, history)
-    if not chosen: return
-    print("Seçilen fırsat:", chosen["title"])
-    img_path = create_story_image(chosen)
-    public_url = upload_to_github_release(img_path)
-    print("Görsel hazır:", public_url)
-
-    if publish_official_api(chosen, public_url):
-        history.append(chosen["link"])
-        save_history(history)
-        print("RESMİ API İLE PAYLAŞIM BAŞARILI!")
-
-if __name__ == "__main__":
-    main()
