@@ -1,4 +1,4 @@
-import os, re, json, time, random, subprocess, requests
+import os, re, html, json, time, random, subprocess, requests
 from io import BytesIO
 from PIL import Image, ImageDraw, ImageFont
 from google import genai
@@ -6,8 +6,6 @@ from instagrapi import Client
 from instagrapi.types import StoryLink
 
 HISTORY_FILE = "history.json"
-API_URL = "https://trendyol.com"
-PROXY_API_URL = f"https://jina.ai{API_URL}"
 
 def load_history():
     if os.path.exists(HISTORY_FILE):
@@ -21,74 +19,68 @@ def save_history(history):
 
 def scrape_products():
     products = []
+    seen = set()
+    queries = [
+        "site:trendyol.com indirim fırsat -p-",
+        "site:trendyol.com çok satanlar -p-",
+        "site:trendyol.com kampanya elektronik moda -p-"
+    ]
+    q = random.choice(queries)
+
+    # Arama motoru üzerinden gerçek Trendyol ürün sayfalarını bul (ABD sunucularından engellenmez)
+    search_url = f"https://duckduckgo.com{requests.utils.quote(q)}"
     headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-        "Accept": "application/json, text/plain, */*"
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     }
+    resp = requests.get(search_url, headers=headers, timeout=30)
+    raw_links = re.findall(r'uddg=([^&"\']+)', resp.text)
 
-    # Yöntem 1: Trendyol Public Search API (Doğrudan veya Proxy üzerinden)
-    for url in [API_URL, PROXY_API_URL]:
+    candidate_urls = []
+    for encoded in raw_links:
+        decoded = requests.utils.unquote(encoded).split("?")[0]
+        if "https://trendyol.com" in decoded and "-p-" in decoded and decoded not in seen:
+            seen.add(decoded)
+            candidate_urls.append(decoded)
+
+    print(f"Bulunan aday ürün linki: {len(candidate_urls)}")
+
+    # Her bir ürün sayfasının açık meta bilgilerini (og:image, og:title, fiyat) Jina üzerinden oku
+    for url in candidate_urls[:12]:
         try:
-            resp = requests.get(url, headers=headers, timeout=45)
-            text = resp.text
-            # Jina proxy başlık eklediyse JSON başlangıcını bul
-            json_start = text.find("{")
-            if json_start == -1:
-                continue
-            data = json.loads(text[json_start:])
-            items = data.get("result", {}).get("products", [])
-            for item in items[:25]:
-                name = item.get("name", "")
-                brand = item.get("brand", {}).get("name", "")
-                url_path = item.get("url", "")
-                images = item.get("images", [])
-                price_info = item.get("price", {})
-                selling_price = price_info.get("sellingPrice") or price_info.get("discountedPrice")
-                original_price = price_info.get("originalPrice")
+            r = requests.get(f"https://jina.ai{url}", headers={"X-Return-Format": "html"}, timeout=30)
+            page_html = html.unescape(r.text)
 
-                if not (name and url_path and images and selling_price):
-                    continue
+            img_m = re.search(r'property=["\']og:image["\'][^>]*content=["\']([^"\']+)["\']', page_html) or \
+                    re.search(r'content=["\'](https://cdn\.dsmcdn\.com/[^"\']+)["\'][^>]*property=["\']og:image["\']', page_html)
+            title_m = re.search(r'property=["\']og:title["\'][^>]*content=["\']([^"\']+)["\']', page_html)
+            prices = re.findall(r'(\d[\d\.,]*\s*TL)', page_html)
 
-                full_link = f"https://trendyol.com{url_path.split('?')[0]}"
-                img_url = f"https://dsmcdn.com{images[0]}" if images[0].startswith("/") else images[0]
-
+            if img_m and title_m:
+                title = title_m.group(1).replace("- Trendyol", "").replace("| Trendyol", "").strip()
+                img_url = img_m.group(1)
                 products.append({
-                    "title": f"{brand} {name}".strip(),
-                    "link": full_link,
+                    "title": title,
+                    "link": url,
                     "img_url": img_url,
-                    "price": f"{selling_price} TL",
-                    "old_price": f"{original_price} TL" if original_price and original_price > selling_price else ""
+                    "price": prices[0] if prices else "İndirimli Fiyat",
+                    "old_price": prices[1] if len(prices) > 1 and prices[1] != prices[0] else ""
                 })
-            if products:
-                print(f"API üzerinden {len(products)} ürün çekildi!")
-                return products
+                if len(products) >= 5:
+                    break
         except Exception as e:
-            print(f"Kaynak denemesi atlandı: {e}")
+            print(f"Ürün detayı atlandı: {e}")
 
-    # Yöntem 2: Yedek HTML içi JSON tarayıcı
-    try:
-        resp = requests.get("https://jina.ai", headers={"X-Return-Format": "html"}, timeout=60)
-        raw = resp.text
-        matches = re.findall(r'"name":"([^"]{5,80})".*?"url":"(/[^"]+-p-\d+[^"]*)".*?"images":\["([^"]+)"\].*?"sellingPrice":([\d\.]+)', raw)
-        for name, url_path, img_path, price in matches[:20]:
-            products.append({
-                "title": name,
-                "link": f"https://trendyol.com{url_path.split('?')[0]}",
-                "img_url": f"https://dsmcdn.com{img_path}" if img_path.startswith("/") else img_path,
-                "price": f"{price} TL",
-                "old_price": ""
-            })
-    except Exception as e:
-        print(f"Yedek tarama hatası: {e}")
-
-    print(f"Bulunan toplam ürün sayısı: {len(products)}")
+    print(f"Hazırlanan ürün sayısı: {len(products)}")
     return products
 
 def select_best_product(products, history):
     available = [p for p in products if p["link"] not in history]
-    if not available: return None
+    if not available:
+        available = products
+    if not available:
+        return None
     client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
-    prompt = f'Aşağıdaki listeden en cazip 1 ürünü seç ve SADECE JSON dön: {{"index": 0, "badge": "GÜNÜN FIRSATI", "caption": "2 cümle açıklama ve 5 hashtag"}} Ürünler: {json.dumps(available[:15], ensure_ascii=False)}'
+    prompt = f'Aşağıdaki listeden en cazip 1 ürünü seç ve SADECE JSON dön: {{"index": 0, "badge": "GÜNÜN FIRSATI", "caption": "2 cümle açıklama ve 5 hashtag"}} Ürünler: {json.dumps(available, ensure_ascii=False)}'
     try:
         res = client.models.generate_content(model="gemini-2.5-flash", contents=prompt)
         data = json.loads(res.text.strip().replace("```json", "").replace("```", "").strip())
@@ -97,7 +89,7 @@ def select_best_product(products, history):
         chosen["caption"] = data.get("caption", f"{chosen['title']} indirimde! #indirim #fırsat")
         return chosen
     except Exception:
-        chosen = random.choice(available[:10])
+        chosen = random.choice(available)
         chosen["badge"] = "GÜNÜN FIRSATI"
         chosen["caption"] = f"🔥 {chosen['title']} harika fiyatıyla!\n\n#indirim #fırsat #kup10indirim"
         return chosen
