@@ -29,7 +29,6 @@ def scrape_products():
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     }
-
     selected_stores = random.sample(STORES, 3)
     g_host = "news." + "google.com"
 
@@ -79,7 +78,7 @@ def select_best_product(products, history):
     Aşağıdaki listeden kullanıcıların en çok tercih ettiği, yüksek indirimli veya kupon kodu avantajı sunan 1 fırsatı seç ve SADECE şu JSON formatında yanıt ver:
     {{
       "index": 0,
-      "headline": "ÜST BÜYÜK MANŞET (EN FAZLA 2 SATIR, BÜYÜK HARF, ÖR: ÇOK SATANLARDA\\nDEV İNDİRİM)",
+      "headline": "ÇOK SATANLARDA\\nDEV İNDİRİM",
       "short_title": "Ürün veya kampanya kısa adı (en fazla 45 karakter)",
       "badge": "kupon fırsatı veya sepette ekstra indirim",
       "caption": "Reels için dikkat çekici 2 cümlelik açıklama ve 5 Türkçe hashtag (link ekleme)"
@@ -105,9 +104,7 @@ def select_best_product(products, history):
 
 def create_gradient_bg(W, H):
     base = Image.new("RGB", (W, H), (255, 138, 30))
-    top_color = (255, 148, 26)
-    mid_color = (252, 82, 48)
-    bot_color = (229, 36, 53)
+    top_color, mid_color, bot_color = (255, 148, 26), (252, 82, 48), (229, 36, 53)
     draw = ImageDraw.Draw(base)
     for y in range(H):
         if y < H // 2:
@@ -139,29 +136,21 @@ def create_media(product):
     except Exception:
         f_pill = f_head = f_title = f_price = f_badge = f_btn = f_tag = ImageFont.load_default()
 
-    # Sol üst "kup10 indirim" rozeti
     draw.rounded_rectangle([65, 65, 395, 145], radius=40, fill=(214, 72, 24))
     draw.text((230, 105), "kup10 indirim", fill=(255, 255, 255), font=f_pill, anchor="mm")
 
-    # Sağ üst mağaza rozeti
     draw.rounded_rectangle([740, 65, 1015, 145], radius=40, fill=(255, 255, 255))
     draw.text((877, 105), product["store"], fill=(242, 101, 34), font=f_pill, anchor="mm")
 
-    # Üst manşet yazısı
-    head_lines = product["headline"].split("\n")
     hy = 235
-    for line in head_lines[:2]:
+    for line in product["headline"].split("\n")[:2]:
         draw.text((W // 2, hy), line.upper(), fill=(255, 255, 255), font=f_head, anchor="mm")
         hy += 75
 
-    # Ortadaki yuvarlatılmış beyaz ana kart
     draw.rounded_rectangle([65, 390, W - 65, 1340], radius=55, fill=(255, 255, 255))
-
-    # Kart içi ürün/kampanya görsel alanı
     draw.rounded_rectangle([180, 445, W - 180, 960], radius=30, fill=(244, 244, 246))
     draw.text((W // 2, 700), product["store"].upper(), fill=(230, 75, 45), font=f_price, anchor="mm")
 
-    # Ürün başlığı (2 satır)
     words = product["short_title"].split()
     t1 = " ".join(words[:4])
     t2 = " ".join(words[4:8])
@@ -169,18 +158,14 @@ def create_media(product):
     if t2:
         draw.text((W // 2, 1075), t2, fill=(30, 30, 35), font=f_title, anchor="mm")
 
-    # Fiyat alanı
     draw.text((W // 2, 1170), product["price"], fill=(232, 68, 42), font=f_price, anchor="mm")
 
-    # Alt turuncu-krem hap rozet
     draw.rounded_rectangle([250, 1235, W - 250, 1300], radius=32, fill=(253, 237, 232))
     draw.text((W // 2, 1267), product["badge"], fill=(216, 67, 21), font=f_badge, anchor="mm")
 
-    # "ÜRÜNÜ İNCELE" koyu buton
     draw.rounded_rectangle([300, 1400, W - 300, 1505], radius=52, fill=(32, 24, 24))
     draw.text((W // 2, 1452), "ÜRÜNÜ İNCELE", fill=(255, 255, 255), font=f_btn, anchor="mm")
 
-    # En altta bir tık büyütülmüş #tanıtım etiketi
     draw.text((W // 2, 1825), "#tanıtım", fill=(255, 255, 255), font=f_tag, anchor="mm")
 
     story_path = "story.jpg"
@@ -199,10 +184,7 @@ def upload_to_github_release(file_path, file_name, content_type):
     repo = os.environ["GITHUB_REPOSITORY"]
     gh_token = os.environ["GITHUB_TOKEN"]
     api_host = "api." + "github.com"
-    headers = {
-        "Authorization": f"Bearer {gh_token}",
-        "Accept": "application/vnd.github+json"
-    }
+    headers = {"Authorization": f"Bearer {gh_token}", "Accept": "application/vnd.github+json"}
 
     r_old = requests.get(f"https://{api_host}/repos/{repo}/releases/tags/media-host", headers=headers, timeout=20)
     if r_old.status_code == 200:
@@ -228,3 +210,15 @@ def upload_to_github_release(file_path, file_name, content_type):
 
 def publish_reels_and_story(product, story_url, reel_url):
     ig_user_id = os.environ["IG_USER_ID"].strip()
+    token = os.environ["IG_ACCESS_TOKEN"].strip()
+    fb_host = "graph." + "facebook.com"
+    base = f"https://{fb_host}/v21.0/{ig_user_id}"
+
+    caption = f"{product['caption']}\n\n🔗 Ürün linki hikayede!\n#tanıtım"
+    r_reel = requests.post(f"{base}/media", data={
+        "media_type": "REELS",
+        "video_url": reel_url,
+        "caption": caption,
+        "share_to_feed": "true",
+        "access_token": token
+    }, timeout=30).json()
