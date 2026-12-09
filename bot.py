@@ -168,8 +168,8 @@ def main():
         print("Hikaye yayın:", requests.post(f"{base}/media_publish", data={"creation_id": r_st["id"], "access_token": token}, timeout=30).json())
 
     # 2. Reels Paylaşımı (Linksiz, altında "Ürün linki hikayede!" yazar)
-    cap = f"{chosen['caption']}\n\n🔗 Ürün linki hikayede!\n#tanıtım"
-        r_reel = requests.post(f"{base}/media", data={"media_type": "REELS", "video_url": r_url, "caption": cap, "share_to_feed": "true", "access_token": token}, timeout=30).json()
+       cap = f"{chosen['caption']}\n\n🔗 Ürün linki hikayede!\n#tanıtım"
+    r_reel = requests.post(f"{base}/media", data={"media_type": "REELS", "video_url": r_url, "caption": cap, "share_to_feed": "true", "access_token": token}, timeout=30).json()
     print("Reels konteyner:", r_reel)
     if "id" in r_reel:
         for _ in range(12):
