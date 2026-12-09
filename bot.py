@@ -6,11 +6,11 @@ from google import genai
 
 HISTORY_FILE = "history.json"
 STORES = [
-    {"name": "Trendyol", "domain": "trendyol.com", "query": "site:trendyol.com indirim fırsat -p-"},
-    {"name": "Hepsiburada", "domain": "hepsiburada.com", "query": "site:hepsiburada.com indirim -pm-"},
-    {"name": "Amazon TR", "domain": "amazon.com.tr", "query": "site:amazon.com.tr indirim dp"},
-    {"name": "n11", "domain": "n11.com", "query": "site:https://n11.com indirim"},
-    {"name": "Pazarama", "domain": "pazarama.com", "query": "site:pazarama.com indirim -p-"}
+    {"name": "Trendyol", "domain": "trendyol.com", "q": "site:trendyol.com çok satanlar indirim kupon TL"},
+    {"name": "Hepsiburada", "domain": "hepsiburada.com", "q": "site:hepsiburada.com çok satanlar indirim TL"},
+    {"name": "Amazon TR", "domain": "amazon.com.tr", "q": "site:amazon.com.tr çok satanlar indirim TL"},
+    {"name": "n11", "domain": "n11.com", "q": "site:n11.com çok satanlar indirim TL"},
+    {"name": "Pazarama", "domain": "pazarama.com", "q": "site:pazarama.com indirim fırsat TL"}
 ]
 
 def load_history():
@@ -21,24 +21,25 @@ def save_history(h):
 
 def scrape_real_store_products():
     products, seen = [], set()
-    jina_prefix = "https://r." + "jina.ai/"
-    bing_host = "www." + "bing.com"
-    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"}
+    s_host = "s." + "jina.ai"
+    r_host = "r." + "jina.ai"
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36", "Accept": "text/plain"}
 
     for store in random.sample(STORES, 3):
         try:
-            # Bing arama sonuçları ABD sunucularından engellenmez ve doğrudan 5 mağazanın gerçek ürün URL'lerini verir
-            r_search = requests.get(f"https://{bing_host}/search", params={"q": store["query"], "cc": "TR", "setlang": "tr"}, headers=headers, timeout=25)
-            found_urls = re.findall(r'href="(https?://(?:www\.)?' + re.escape(store["domain"]) + r'/[^"]+)"', html.unescape(r_search.text))
+            # Jina Search API üzerinden doğrudan 5 mağazanın gerçek ürün linklerini çek
+            q_enc = requests.utils.quote(store["q"])
+            resp = requests.get(f"https://{s_host}/{q_enc}", headers=headers, timeout=35)
+            raw_links = re.findall(r'https?://(?:www\.)?' + re.escape(store["domain"]) + r'/[^\s\)\]\>"\']+', resp.text)
 
-            for raw_u in found_urls:
-                clean_u = raw_u.split("?")[0].split("#")[0]
+            for raw_u in raw_links:
+                clean_u = raw_u.split("?")[0].split("#")[0].rstrip(".,;)")
                 if clean_u in seen: continue
                 if not any(k in clean_u for k in ["-p-", "-pm-", "/dp/", "/urun/"]): continue
                 seen.add(clean_u)
 
-                # Gerçek ürün sayfasından ürün adı, yüksek çözünürlüklü ürün görseli ve fiyat bilgisini çek
-                r_prod = requests.get(f"{jina_prefix}{clean_u}", headers={"X-Return-Format": "html"}, timeout=25)
+                # Ürün sayfasından gerçek ürün fotoğrafı, adı ve TL fiyatını çek
+                r_prod = requests.get(f"https://{r_host}/{clean_u}", headers={"X-Return-Format": "html"}, timeout=25)
                 p_html = html.unescape(r_prod.text)
 
                 img_m = re.search(r'property=["\']og:image["\'][^>]*content=["\'](https://[^"\']+)["\']', p_html) or \
@@ -57,10 +58,10 @@ def scrape_real_store_products():
                     "img_url": img_m.group(1),
                     "price": prices[0] if prices else "GÜNÜN FIRSATI"
                 })
-                if len(products) >= 6: break
+                if len(products) >= 5: break
         except Exception as e:
             print(f"{store['name']} tarama atlandı: {e}")
-        if len(products) >= 6: break
+        if len(products) >= 5: break
 
     print(f"5 mağazadan çekilen gerçek ürün sayısı: {len(products)}")
     return products
@@ -68,7 +69,7 @@ def select_best_product(products, history):
     avail = [p for p in products if p["link"] not in history] or products
     if not avail: return None
     client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
-    prompt = f'Çok satan ve indirimli en cazip ürünü seç ve SADECE JSON dön: {{"index": 0, "headline": "ÇOK SATANLARDA\\nDEV İNDİRİM", "short_title": "Kısa ürün adı max 45 karakter", "badge": "sepette ekstra indirim", "caption": "2 cümle heyecanlı Reels açıklaması ve 5 Türkçe hashtag (link yazma)"}} Liste: {json.dumps(avail, ensure_ascii=False)}'
+    prompt = f'En cazip indirimli ve çok satan ürünü seç ve SADECE JSON dön: {{"index": 0, "headline": "ÇOK SATANLARDA\\nDEV İNDİRİM", "short_title": "Kısa ürün adı max 45 karakter", "badge": "sepette ekstra indirim", "caption": "2 cümle heyecanlı Reels açıklaması ve 5 Türkçe hashtag (link yazma)"}} Liste: {json.dumps(avail, ensure_ascii=False)}'
     try:
         res = client.models.generate_content(model="gemini-2.5-flash", contents=prompt)
         data = json.loads(res.text.strip().replace("```json", "").replace("```", "").strip())
