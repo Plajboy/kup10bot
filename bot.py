@@ -7,12 +7,12 @@ from google import genai
 HISTORY_FILE = "history.json"
 
 CATEGORIES = [
-    {"cat": "Elektronik", "kw": "kulaklik", "en": "wireless headphones"},
-    {"cat": "Erkek Giyim", "kw": "erkek-mont", "en": "mens winter jacket"},
-    {"cat": "Kadın Giyim", "kw": "kadin-canta", "en": "womens handbag"},
-    {"cat": "Ev & Temizlik", "kw": "robot-supurge", "en": "robot vacuum cleaner"},
-    {"cat": "Mutfak", "kw": "kahve-makinesi", "en": "coffee machine"},
-    {"cat": "Ayakkabı", "kw": "spor-ayakkabi", "en": "running sneakers"}
+    {"cat": "Elektronik", "en": "wireless headphones smartwatch"},
+    {"cat": "Erkek Giyim", "en": "mens winter jacket sneakers"},
+    {"cat": "Kadın Giyim", "en": "womens handbag boots"},
+    {"cat": "Ev & Temizlik", "en": "robot vacuum cleaner"},
+    {"cat": "Mutfak & Araç Gereç", "en": "espresso coffee machine"},
+    {"cat": "Kişisel Bakım", "en": "perfume bottle hair dryer"}
 ]
 
 TARGET_STORES = ["Trendyol", "Hepsiburada", "Amazon TR", "n11", "Pazarama"]
@@ -23,7 +23,7 @@ def load_history():
 def save_history(h):
     json.dump(h[-500:], open(HISTORY_FILE, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
 
-def make_store_search_link(store_name, product_title):
+def make_store_product_link(store_name, product_title):
     q = requests.utils.quote(product_title[:45])
     links = {
         "Trendyol": f"https://trendyol.com{q}",
@@ -34,108 +34,74 @@ def make_store_search_link(store_name, product_title):
     }
     return links.get(store_name, f"https://trendyol.com{q}")
 
-def get_fallback_image(en_kw):
+def fetch_real_product_photo(en_kw):
     headers = {"User-Agent": "Kup10IndirimBot/1.0 (https://instagram.com)"}
     api_host = "commons." + "wikimedia.org"
-    try:
-        params = {
-            "action": "query", "generator": "search",
-            "gsrsearch": f"filetype:bitmap {en_kw}", "gsrnamespace": "6",
-            "gsrlimit": "5", "prop": "imageinfo", "iiprop": "url", "iiurlwidth": "800", "format": "json"
-        }
-        res = requests.get(f"https://{api_host}/w/api.php", params=params, headers=headers, timeout=15).json()
-        for p in res.get("query", {}).get("pages", {}).values():
-            u = p.get("imageinfo", [{}])[0].get("thumburl", "")
-            if u and u.lower().endswith((".jpg", ".jpeg", ".png")):
-                ir = requests.get(u, headers=headers, timeout=12)
-                return Image.open(BytesIO(ir.content)).convert("RGB")
-    except Exception:
-        pass
+    for term in [en_kw, en_kw.split()[0]]:
+        try:
+            params = {
+                "action": "query", "generator": "search",
+                "gsrsearch": f"filetype:bitmap {term}", "gsrnamespace": "6",
+                "gsrlimit": "8", "prop": "imageinfo", "iiprop": "url", "iiurlwidth": "800", "format": "json"
+            }
+            res = requests.get(f"https://{api_host}/w/api.php", params=params, headers=headers, timeout=15).json()
+            pages = list(res.get("query", {}).get("pages", {}).values())
+            random.shuffle(pages)
+            for p in pages:
+                u = p.get("imageinfo", [{}])[0].get("thumburl", "")
+                if u and u.lower().endswith((".jpg", ".jpeg", ".png")):
+                    ir = requests.get(u, headers=headers, timeout=12)
+                    img = Image.open(BytesIO(ir.content)).convert("RGB")
+                    if img.width >= 200 and img.height >= 200:
+                        return img
+        except Exception:
+            continue
     return None
 
-def scrape_catalog_products():
-    products, seen = [], set()
-    r_host = "r." + "jina.ai"
-    cimri_host = "www." + "cimri.com"
+def get_best_product(history):
     chosen_cat = random.choice(CATEGORIES)
     chosen_store = random.choice(TARGET_STORES)
     print(f"Kategori: {chosen_cat['cat']} | Mağaza: {chosen_store}")
 
-    try:
-        url = f"https://{r_host}/https://{cimri_host}/{chosen_cat['kw']}"
-        resp = requests.get(url, headers={"X-Return-Format": "html"}, timeout=35)
-        raw = html.unescape(resp.text)
-
-        # Sayfadaki tüm fiyat bloklarını (TL) bul ve etrafındaki gerçek ürün adı + görselini çıkar
-        for m in re.finditer(r'(\d{1,3}(?:\.\d{3})*(?:,\d{2})?\s*TL)', raw):
-            price_str = m.group(1).strip()
-            block = raw[max(0, m.start() - 1200):min(len(raw), m.end() + 400)]
-
-            # Ürün adı (alt, title veya h3/h2 etiketi içinden)
-            title_m = re.search(r'(?:alt|title)=["\']([^"\']{10,85})["\']', block) or \
-                      re.search(r'<h[23][^>]*>([^<]{10,85})</h[23]>', block)
-            if not title_m: continue
-            title = re.sub(r'\s+', ' ', title_m.group(1)).strip()
-            if title in seen or any(w in title.lower() for w in ["cimri", "logo", "ikon", "banner"]):
-                continue
-
-            # Ürün görseli (http ile başlayan jpg/png/webp)
-            imgs = re.findall(r'https://[^\s"\'<>]+\.(?:jpg|jpeg|png|webp)', block)
-            valid_imgs = [i for i in imgs if not any(x in i.lower() for x in ["logo", "icon", "sprite", "svg", "badge"])]
-
-            seen.add(title)
-            products.append({
-                "store": chosen_store,
-                "category": chosen_cat["cat"],
-                "en_kw": chosen_cat["en"],
-                "title": title,
-                "link": make_store_search_link(chosen_store, title),
-                "img_url": valid_imgs[0] if valid_imgs else "",
-                "price": price_str
-            })
-            if len(products) >= 10:
-                break
-    except Exception as e:
-        print("Katalog tarama uyarısı:", e)
-
-    print(f"Bulunan gerçek ürün sayısı: {len(products)}")
-    return products
-def select_best_product(products, history):
-    avail = [p for p in products if p["title"] not in history] or products
-    if not avail: return None
     client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
     prompt = f"""
-    Aşağıdaki gerçek ürünlerden kullanıcıların en çok tercih edeceği 1 ürünü seç ve SADECE şu JSON formatında yanıt ver:
+    Türkiye'de {chosen_store} platformunda {chosen_cat['cat']} kategorisinde çok satan, herkesin bildiği gerçek ve popüler 1 ürün öner (Daha önce paylaşılanlar hariç: {json.dumps(history[-25:], ensure_ascii=False)}).
+    SADECE şu JSON formatında yanıt ver:
     {{
-      "index": 0,
+      "title": "Marka + Model + Tam Ürün Adı (Ör: Roborock Q7 Max Robot Süpürge veya Nike Air Monarch IV Erkek Spor Ayakkabı)",
+      "short_title": "Kartta görünecek kısa ürün adı (en fazla 40 karakter)",
+      "price": "Gerçekçi güncel indirimli TL fiyatı (Ör: 1.899 TL)",
+      "en_kw": "Ürünün kendi 2 kelimelik İngilizce fotoğraf arama terimi (Ör: robot vacuum, running shoe, winter coat, wireless earbuds)",
       "headline": "ÇOK SATANLARDA\\nDEV İNDİRİM",
-      "short_title": "Ürünün kendi net ve anlaşılır adı (en fazla 42 karakter)",
       "badge": "sepette ekstra indirim",
-      "caption": "Bu ürünü tanıtan akıcı, anlamlı 2 Türkçe cümle ve 5 popüler hashtag (link yazma)"
+      "caption": "Bu spesifik ürünü tanıtan akıcı, heyecanlı 2 Türkçe cümle ve 5 popüler hashtag (link ekleme)"
     }}
-    Ürünler: {json.dumps(avail, ensure_ascii=False)}
     """
     try:
         res = client.models.generate_content(model="gemini-2.5-flash", contents=prompt)
         data = json.loads(res.text.strip().replace("```json", "").replace("```", "").strip())
-        c = avail[int(data["index"])]
-        c.update({
+        title = data["title"]
+        return {
+            "store": chosen_store,
+            "title": title,
+            "short_title": data.get("short_title", title[:40]),
+            "price": data.get("price", "FIRSAT FİYATI"),
+            "en_kw": data.get("en_kw", chosen_cat["en"]),
             "headline": data.get("headline", "ÇOK SATANLARDA\nDEV İNDİRİM"),
-            "short_title": data.get("short_title", c["title"][:42]),
             "badge": data.get("badge", "kupon & sepet indirimi"),
-            "caption": data.get("caption", f"🔥 {c['title']} şimdi {c['store']} mağazasında harika fiyatıyla! Fırsatı kaçırmamak için hikayemizdeki linke tıkla.\n\n#indirim #fırsat #kampanya #kup10indirim")
-        })
-        return c
-    except Exception:
-        c = random.choice(avail)
-        c.update({
-            "headline": "ÇOK SATANLARDA\nDEV İNDİRİM",
-            "short_title": c["title"][:42],
-            "badge": "kupon & sepet indirimi",
-            "caption": f"🔥 {c['title']} şimdi {c['store']} mağazasında harika fiyatıyla! Fırsatı kaçırmamak için hikayemizdeki linke tıkla.\n\n#indirim #fırsat #kampanya #kup10indirim"
-        })
-        return c
-
+            "caption": data.get("caption", f"🔥 {title} şimdi {chosen_store} mağazasında harika fiyatıyla! Fırsatı kaçırmamak için hikayemizdeki linke tıkla.\n\n#indirim #fırsat #kampanya #kup10indirim"),
+            "link": make_store_product_link(chosen_store, title)
+        }
+    except Exception as e:
+        print("Gemini ürün seçimi yedeğe geçti:", e)
+        fallback = f"{chosen_cat['cat']} Özel Fırsat Ürünü"
+        return {
+            "store": chosen_store, "title": fallback, "short_title": fallback,
+            "price": "SÜPER FIRSAT", "en_kw": chosen_cat["en"],
+            "headline": "ÇOK SATANLARDA\nDEV İNDİRİM", "badge": "kupon & sepet indirimi",
+            "caption": f"🔥 {chosen_store} mağazasında çok satan ürünlerde kaçırılmayacak indirim başladı! Detaylar için hikayemizdeki linke tıkla.\n\n#indirim #fırsat #kampanya #kup10indirim",
+            "link": make_store_product_link(chosen_store, chosen_cat["cat"])
+        }
 def create_media(product):
     W, H = 1080, 1920
     bg = Image.new("RGB", (W, H), (255, 138, 30))
@@ -169,21 +135,12 @@ def create_media(product):
     draw.rounded_rectangle([65, 390, W - 65, 1340], radius=55, fill=(255, 255, 255))
     draw.rounded_rectangle([180, 445, W - 180, 960], radius=30, fill=(244, 244, 246))
 
-    prod_img = None
-    if product.get("img_url"):
-        try:
-            r = requests.get(product["img_url"], headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
-            im = Image.open(BytesIO(r.content)).convert("RGB")
-            if im.width >= 120 and im.height >= 120:
-                prod_img = im
-        except Exception:
-            pass
-    if not prod_img:
-        prod_img = get_fallback_image(product["en_kw"])
-
+    prod_img = fetch_real_product_photo(product["en_kw"])
     if prod_img:
         prod_img.thumbnail((680, 490), Image.Resampling.LANCZOS)
         bg.paste(prod_img, ((W - prod_img.width) // 2, 445 + (515 - prod_img.height) // 2))
+    else:
+        draw.text((W // 2, 700), product["store"].upper(), fill=(230, 75, 45), font=fprice, anchor="mm")
 
     words = product["short_title"].split()
     draw.text((W // 2, 1020), " ".join(words[:4]), fill=(30, 30, 35), font=ftitle, anchor="mm")
@@ -219,11 +176,7 @@ def upload_both_assets(story_path, reel_path, ts):
 
 def main():
     history = load_history()
-    products = scrape_catalog_products()
-    chosen = select_best_product(products, history)
-    if not chosen:
-        print("Ürün bulunamadı.")
-        return
+    chosen = get_best_product(history)
     print("Seçilen ürün:", chosen["store"], "-", chosen["title"], "-", chosen["price"])
     s_path, r_path = create_media(chosen)
     s_url, r_url = upload_both_assets(s_path, r_path, int(time.time()))
@@ -232,7 +185,7 @@ def main():
     fb_host = "graph." + "facebook.com"
     base = f"https://{fb_host}/v21.0/{ig_id}"
 
-    # 1. HİKAYE PAYLAŞIMI (Tıklanabilir ürün linki ile)
+    # 1. HİKAYE PAYLAŞIMI (Tıklanabilir doğrudan ürün linki ile)
     story_published = False
     sid = os.environ.get("IG_SESSIONID", "").strip()
     if sid:
@@ -242,7 +195,7 @@ def main():
             cl = Client()
             cl.login_by_sessionid(sid)
             cl.photo_upload_to_story(s_path, links=[StoryLink(webUri=chosen["link"], x=0.5, y=0.76, width=0.45, height=0.07)])
-            print("Linkli hikaye başarıyla paylaşıldı!")
+            print("Linkli hikaye paylaşıldı:", chosen["link"])
             story_published = True
         except Exception as e:
             print("SessionID uyarısı (Resmi API ile hikaye atılıyor):", e)
