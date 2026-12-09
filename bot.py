@@ -97,14 +97,14 @@ def create_media(product):
 
     draw.rounded_rectangle([65, 390, W - 65, 1340], radius=55, fill=(255, 255, 255))
     draw.rounded_rectangle([180, 445, W - 180, 960], radius=30, fill=(244, 244, 246))
-    draw.text((W // 2, 700), product["store"].upper(), fill=(230, 75, 45), font=fprice, anchor="mm")
+    draw.text((W // 2, 700), product["store"].upper(), fill=(230, 75, 45), font=f_price, anchor="mm")
 
     words = product["short_title"].split()
     draw.text((W // 2, 1020), " ".join(words[:4]), fill=(30, 30, 35), font=ftitle, anchor="mm")
     if len(words) > 4:
         draw.text((W // 2, 1075), " ".join(words[4:8]), fill=(30, 30, 35), font=ftitle, anchor="mm")
 
-    draw.text((W // 2, 1170), product["price"], fill=(232, 68, 42), font=fprice, anchor="mm")
+    draw.text((W // 2, 1170), product["price"], fill=(232, 68, 42), font=f_price, anchor="mm")
     draw.rounded_rectangle([250, 1235, W - 250, 1300], radius=32, fill=(253, 237, 232))
     draw.text((W // 2, 1267), product["badge"], fill=(216, 67, 21), font=fpill, anchor="mm")
 
@@ -141,7 +141,8 @@ def main():
     r_url = upload_asset(r_path, f"reel_{ts}.mp4", "video/mp4")
 
     ig_id, token = os.environ["IG_USER_ID"].strip(), os.environ["IG_ACCESS_TOKEN"].strip()
-    base = f"https://facebook.com{ig_id}"
+    fb_host = "graph." + "facebook.com"
+    base = f"https://{fb_host}/v21.0/{ig_id}"
 
     # 1. Reels Paylaşımı (Link yok, "link hikayede" yazılı)
     cap = f"{chosen['caption']}\n\n🔗 Ürün linki hikayede!\n#tanıtım"
@@ -150,7 +151,7 @@ def main():
     if "id" in r_reel:
         for _ in range(12):
             time.sleep(5)
-            st = requests.get(f"https://facebook.com{r_reel['id']}", params={"fields": "status_code", "access_token": token}, timeout=20).json()
+            st = requests.get(f"https://{fb_host}/v21.0/{r_reel['id']}", params={"fields": "status_code", "access_token": token}, timeout=20).json()
             if st.get("status_code") == "FINISHED": break
         pub = requests.post(f"{base}/media_publish", data={"creation_id": r_reel["id"], "access_token": token}, timeout=30).json()
         print("Reels yayın:", pub)
