@@ -1,4 +1,4 @@
-import os, re, html, json, time, random, subprocess, requests
+import os, re, json, time, random, subprocess, requests
 from io import BytesIO
 from PIL import Image, ImageDraw, ImageFont
 from google import genai
@@ -6,7 +6,8 @@ from instagrapi import Client
 from instagrapi.types import StoryLink
 
 HISTORY_FILE = "history.json"
-TARGET_URL = "https://jina.ai"
+API_URL = "https://trendyol.com"
+PROXY_API_URL = f"https://jina.ai{API_URL}"
 
 def load_history():
     if os.path.exists(HISTORY_FILE):
@@ -19,55 +20,68 @@ def save_history(history):
         json.dump(history[-500:], f, ensure_ascii=False, indent=2)
 
 def scrape_products():
+    products = []
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-        "X-Return-Format": "html"
+        "Accept": "application/json, text/plain, */*"
     }
-    resp = requests.get(TARGET_URL, headers=headers, timeout=60)
-    raw_html = html.unescape(resp.text)
-    print(f"Çekilen HTML uzunluğu: {len(raw_html)} karakter")
 
-    products = []
-    seen = set()
+    # Yöntem 1: Trendyol Public Search API (Doğrudan veya Proxy üzerinden)
+    for url in [API_URL, PROXY_API_URL]:
+        try:
+            resp = requests.get(url, headers=headers, timeout=45)
+            text = resp.text
+            # Jina proxy başlık eklediyse JSON başlangıcını bul
+            json_start = text.find("{")
+            if json_start == -1:
+                continue
+            data = json.loads(text[json_start:])
+            items = data.get("result", {}).get("products", [])
+            for item in items[:25]:
+                name = item.get("name", "")
+                brand = item.get("brand", {}).get("name", "")
+                url_path = item.get("url", "")
+                images = item.get("images", [])
+                price_info = item.get("price", {})
+                selling_price = price_info.get("sellingPrice") or price_info.get("discountedPrice")
+                original_price = price_info.get("originalPrice")
 
-    # HTML içindeki göreceli (/urun-p-123) veya tam ürün linklerini yakala
-    for match in re.finditer(r'href=["\']((?:https?://www\.trendyol\.com)?/[^"\'\s\?]+-p-\d+)[^"\']*["\']', raw_html):
-        path = match.group(1)
-        clean_link = path if path.startswith("http") else f"https://trendyol.com{path}"
-        if clean_link in seen:
-            continue
+                if not (name and url_path and images and selling_price):
+                    continue
 
-        # Linkin etrafındaki ürün kartı HTML bloğunu incele
-        start = max(0, match.start() - 400)
-        end = min(len(raw_html), match.end() + 2500)
-        block = raw_html[start:end]
+                full_link = f"https://trendyol.com{url_path.split('?')[0]}"
+                img_url = f"https://dsmcdn.com{images[0]}" if images[0].startswith("/") else images[0]
 
-        # Ürün görselini bul (https://dsmcdn.com)
-        imgs = re.findall(r'https://cdn\.dsmcdn\.com/[^\s"\'<>]+\.(?:jpg|jpeg|png|webp)', block)
-        valid_imgs = [i for i in imgs if "icon" not in i and "logo" not in i and "badge" not in i]
-        if not valid_imgs:
-            continue
+                products.append({
+                    "title": f"{brand} {name}".strip(),
+                    "link": full_link,
+                    "img_url": img_url,
+                    "price": f"{selling_price} TL",
+                    "old_price": f"{original_price} TL" if original_price and original_price > selling_price else ""
+                })
+            if products:
+                print(f"API üzerinden {len(products)} ürün çekildi!")
+                return products
+        except Exception as e:
+            print(f"Kaynak denemesi atlandı: {e}")
 
-        # HTML etiketlerini temizleyip içindeki metin ve fiyatları çıkar
-        clean_text = re.sub(r'<[^>]+>', ' ', block)
-        clean_text = re.sub(r'\s+', ' ', clean_text)
-        prices = re.findall(r'(\d[\d\.,]*\s*TL)', clean_text)
-        if not prices:
-            continue
+    # Yöntem 2: Yedek HTML içi JSON tarayıcı
+    try:
+        resp = requests.get("https://jina.ai", headers={"X-Return-Format": "html"}, timeout=60)
+        raw = resp.text
+        matches = re.findall(r'"name":"([^"]{5,80})".*?"url":"(/[^"]+-p-\d+[^"]*)".*?"images":\["([^"]+)"\].*?"sellingPrice":([\d\.]+)', raw)
+        for name, url_path, img_path, price in matches[:20]:
+            products.append({
+                "title": name,
+                "link": f"https://trendyol.com{url_path.split('?')[0]}",
+                "img_url": f"https://dsmcdn.com{img_path}" if img_path.startswith("/") else img_path,
+                "price": f"{price} TL",
+                "old_price": ""
+            })
+    except Exception as e:
+        print(f"Yedek tarama hatası: {e}")
 
-        slug = clean_link.split("/")[-1].split("-p-")[0].replace("-", " ").title()
-        seen.add(clean_link)
-        products.append({
-            "title": slug if len(slug) > 4 else "Trendyol Fırsat Ürünü",
-            "link": clean_link,
-            "img_url": valid_imgs[0],
-            "price": prices[-1],
-            "old_price": prices[0] if len(prices) > 1 and prices[0] != prices[-1] else ""
-        })
-        if len(products) >= 20:
-            break
-
-    print(f"Bulunan ürün sayısı: {len(products)}")
+    print(f"Bulunan toplam ürün sayısı: {len(products)}")
     return products
 
 def select_best_product(products, history):
