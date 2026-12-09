@@ -25,34 +25,55 @@ def scrape_products():
         browser = p.chromium.launch(headless=True, args=["--disable-blink-features=AutomationControlled"])
         context = browser.new_context(
             user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-            viewport={"width": 1920, "height": 1080}, locale="tr-TR"
+            viewport={"width": 1920, "height": 1080}, locale="tr-TR", timezone_id="Europe/Istanbul"
         )
         page = context.new_page()
         page.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined})")
-        page.goto(TRENDYOL_URL, timeout=60000)
-        page.wait_for_timeout(6000)
-        for card in page.query_selector_all("div.p-card-wrppr")[:25]:
+        page.goto(TRENDYOL_URL, wait_until="domcontentloaded", timeout=60000)
+        page.wait_for_timeout(7000)
+        page.mouse.wheel(0, 1500)
+        page.wait_for_timeout(3000)
+
+        print("Sayfa başlığı:", page.title())
+
+        # Sayfadaki ürün kartlarını ve -p- içeren ürün linklerini topla
+        links = page.query_selector_all("a[href*='-p-']")
+        seen_urls = set()
+
+        for a in links:
             try:
-                link_el = card.query_selector("a")
-                img_el = card.query_selector("img.p-card-img")
-                brand_el = card.query_selector("span.prdct-desc-cntnr-ttl")
-                name_el = card.query_selector("span.prdct-desc-cntnr-name")
-                price_el = card.query_selector("div.prc-box-dscntd")
-                old_price_el = card.query_selector("div.prc-box-orgnl")
-                if not (link_el and img_el and price_el): continue
-                href = link_el.get_attribute("href")
-                full_link = f"https://trendyol.com{href.split('?')[0]}" if href.startswith("/") else href
-                img_url = img_el.get_attribute("src")
-                if img_url and "http" in img_url:
-                    products.append({
-                        "title": f"{brand_el.inner_text().strip() if brand_el else ''} {name_el.inner_text().strip() if name_el else ''}".strip(),
-                        "link": full_link, "img_url": img_url,
-                        "price": price_el.inner_text().strip(),
-                        "old_price": old_price_el.inner_text().strip() if old_price_el else ""
-                    })
-            except Exception: continue
+                href = a.get_attribute("href")
+                if not href: continue
+                clean_link = f"https://trendyol.com{href.split('?')[0]}" if href.startswith("/") else href.split('?')[0]
+                if clean_link in seen_urls: continue
+
+                img = a.query_selector("img")
+                img_url = img.get_attribute("src") if img else None
+                if not img_url or "http" not in img_url: continue
+
+                raw_text = a.inner_text().strip()
+                lines = [line.strip() for line in raw_text.split("\n") if line.strip()]
+                if len(lines) < 2: continue
+
+                prices = [l for l in lines if "TL" in l]
+                non_prices = [l for l in lines if "TL" not in l and len(l) > 3]
+
+                if not prices or not non_prices: continue
+
+                seen_urls.add(clean_link)
+                products.append({
+                    "title": " ".join(non_prices[:2]),
+                    "link": clean_link,
+                    "img_url": img_url,
+                    "price": prices[-1],
+                    "old_price": prices[0] if len(prices) > 1 and prices[0] != prices[-1] else ""
+                })
+                if len(products) >= 20:
+                    break
+            except Exception:
+                continue
         browser.close()
-    print(f"Çekilen ürün: {len(products)}")
+    print(f"Çekilen ürün sayısı: {len(products)}")
     return products
 
 def select_best_product(products, history):
@@ -109,16 +130,19 @@ def main():
         return
     chosen = select_best_product(products, history)
     if not chosen: return
+    print("Seçilen ürün:", chosen["title"], chosen["price"])
     story_path, reel_path = create_media(chosen)
     cl = Client()
     cl.delay_range = [2, 5]
     cl.login(os.environ["IG_USERNAME"], os.environ["IG_PASSWORD"])
+    print("Instagram girişi başarılı!")
     cl.photo_upload_to_story(story_path, links=[StoryLink(webUri=chosen["link"], x=0.5, y=0.88, width=0.6, height=0.08)])
+    print("Hikaye paylaşıldı!")
     time.sleep(5)
     cl.clip_upload(reel_path, caption=f"{chosen['caption']}\n\n🔗 Ürün Linki:\n{chosen['link']}")
+    print("Reels paylaşıldı!")
     history.append(chosen["link"])
     save_history(history)
-    print("Paylaşım tamamlandı!")
 
 if __name__ == "__main__":
     main()
