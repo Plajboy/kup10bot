@@ -1,4 +1,4 @@
-name: Kup10 Bot
+name: Yeni Kup10 Bot
 on:
   schedule:
     - cron: '0 7-21 * * *'
