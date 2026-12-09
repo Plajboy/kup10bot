@@ -1,4 +1,4 @@
-name: Kup10 Bot V4
+name: Kup10 Bot V5
 on:
   schedule:
     - cron: '0 7-21 * * *'
@@ -13,9 +13,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - run: |
-          pip install -r requirements.txt
-          playwright install chromium
+      - run: pip install -r requirements.txt
       - env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           IG_USERNAME: ${{ secrets.IG_USERNAME }}
