@@ -97,14 +97,14 @@ def create_media(product):
 
     draw.rounded_rectangle([65, 390, W - 65, 1340], radius=55, fill=(255, 255, 255))
     draw.rounded_rectangle([180, 445, W - 180, 960], radius=30, fill=(244, 244, 246))
-    draw.text((W // 2, 700), product["store"].upper(), fill=(230, 75, 45), font=f_price, anchor="mm")
+    draw.text((W // 2, 700), product["store"].upper(), fill=(230, 75, 45), font=fprice, anchor="mm")
 
     words = product["short_title"].split()
     draw.text((W // 2, 1020), " ".join(words[:4]), fill=(30, 30, 35), font=ftitle, anchor="mm")
     if len(words) > 4:
         draw.text((W // 2, 1075), " ".join(words[4:8]), fill=(30, 30, 35), font=ftitle, anchor="mm")
 
-    draw.text((W // 2, 1170), product["price"], fill=(232, 68, 42), font=f_price, anchor="mm")
+    draw.text((W // 2, 1170), product["price"], fill=(232, 68, 42), font=fprice, anchor="mm")
     draw.rounded_rectangle([250, 1235, W - 250, 1300], radius=32, fill=(253, 237, 232))
     draw.text((W // 2, 1267), product["badge"], fill=(216, 67, 21), font=fpill, anchor="mm")
 
@@ -144,7 +144,6 @@ def main():
     fb_host = "graph." + "facebook.com"
     base = f"https://{fb_host}/v21.0/{ig_id}"
 
-    # 1. Reels Paylaşımı (Link yok, "link hikayede" yazılı)
     cap = f"{chosen['caption']}\n\n🔗 Ürün linki hikayede!\n#tanıtım"
     r_reel = requests.post(f"{base}/media", data={"media_type": "REELS", "video_url": r_url, "caption": cap, "share_to_feed": "true", "access_token": token}, timeout=30).json()
     print("Reels konteyner:", r_reel)
@@ -159,7 +158,6 @@ def main():
             history.append(chosen["link"])
             save_history(history)
 
-    # 2. Hikaye Paylaşımı
     r_st = requests.post(f"{base}/media", data={"image_url": s_url, "media_type": "STORIES", "access_token": token}, timeout=30).json()
     if "id" in r_st:
         time.sleep(5)
