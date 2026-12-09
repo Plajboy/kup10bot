@@ -27,12 +27,10 @@ def scrape_products():
     ]
     q = random.choice(queries)
 
-    # Arama motoru üzerinden gerçek Trendyol ürün sayfalarını bul (ABD sunucularından engellenmez)
-    search_url = f"https://duckduckgo.com{requests.utils.quote(q)}"
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     }
-    resp = requests.get(search_url, headers=headers, timeout=30)
+    resp = requests.get("https://duckduckgo.com", params={"q": q}, headers=headers, timeout=30)
     raw_links = re.findall(r'uddg=([^&"\']+)', resp.text)
 
     candidate_urls = []
@@ -44,7 +42,6 @@ def scrape_products():
 
     print(f"Bulunan aday ürün linki: {len(candidate_urls)}")
 
-    # Her bir ürün sayfasının açık meta bilgilerini (og:image, og:title, fiyat) Jina üzerinden oku
     for url in candidate_urls[:12]:
         try:
             r = requests.get(f"https://jina.ai{url}", headers={"X-Return-Format": "html"}, timeout=30)
