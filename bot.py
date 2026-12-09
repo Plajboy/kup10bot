@@ -20,46 +20,54 @@ def save_history(history):
 def scrape_products():
     products = []
     seen = set()
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "Accept": "application/rss+xml, application/xml, text/xml, */*"
+    }
 
-    # Google News RSS üzerinden Trendyol indirimlerini çek (Asla engellenmez)
-    rss_url = "https://google.com"
-    resp = requests.get(rss_url, timeout=30)
-    items = re.findall(r'<item>(.*?)</item>', resp.text, re.DOTALL)
-    print(f"RSS üzerinden bulunan fırsat sayısı: {len(items)}")
+    rss_sources = [
+        "https://donanimhaber.com",
+        "https://google.com",
+        "https://google.com"
+    ]
 
-    for item in items[:15]:
-        title_m = re.search(r'<title>(.*?)</title>', item)
-        link_m = re.search(r'<link>(.*?)</link>', item)
-        if not (title_m and link_m):
-            continue
-
-        title = html.unescape(title_m.group(1)).split(" - ")[0].strip()
-        link = link_m.group(1).strip()
-        if link in seen or len(title) < 10:
-            continue
-        seen.add(link)
-
-        # Ürün/fırsat görselini Wikimedia/Unsplash açık alışveriş görsellerinden veya sayfa meta'sından al
-        img_url = "https://unsplash.com"
+    for rss_url in rss_sources:
         try:
-            r = requests.get(f"https://jina.ai{link}", headers={"X-Return-Format": "html"}, timeout=15)
-            og = re.search(r'property=["\']og:image["\'][^>]*content=["\'](https://[^"\']+)["\']', r.text)
-            if og and "google" not in og.group(1):
-                img_url = og.group(1)
-        except Exception:
-            pass
+            resp = requests.get(rss_url, headers=headers, timeout=25)
+            items = re.findall(r'<item>(.*?)</item>', resp.text, re.DOTALL)
+            print(f"Kaynak tarandı ({rss_url[:35]}...): {len(items)} öğe")
 
-        products.append({
-            "title": title,
-            "link": link,
-            "img_url": img_url,
-            "price": "GÜNÜN FIRSATI",
-            "old_price": ""
-        })
-        if len(products) >= 5:
+            for item in items[:15]:
+                title_m = re.search(r'<title>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</title>', item, re.DOTALL)
+                link_m = re.search(r'<link>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</link>', item, re.DOTALL)
+                if not (title_m and link_m):
+                    continue
+
+                title = html.unescape(title_m.group(1)).split(" - ")[0].strip()
+                link = link_m.group(1).strip()
+                if link in seen or len(title) < 8:
+                    continue
+                seen.add(link)
+
+                # Önce RSS içindeki görseli ara, yoksa açık alışveriş görseli kullan
+                img_m = re.search(r'url=["\'](https://[^"\']+\.(?:jpg|jpeg|png|webp))["\']', item)
+                img_url = img_m.group(1) if img_m else "https://unsplash.com"
+
+                products.append({
+                    "title": title,
+                    "link": link,
+                    "img_url": img_url,
+                    "price": "GÜNÜN FIRSATI",
+                    "old_price": ""
+                })
+                if len(products) >= 8:
+                    break
+        except Exception as e:
+            print(f"Kaynak atlandı: {e}")
+        if len(products) >= 8:
             break
 
-    print(f"Hazırlanan ürün sayısı: {len(products)}")
+    print(f"Hazırlanan toplam fırsat: {len(products)}")
     return products
 
 def select_best_product(products, history):
@@ -69,13 +77,13 @@ def select_best_product(products, history):
     if not available:
         return None
     client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
-    prompt = f'Aşağıdaki listeden en dikkat çekici 1 fırsatı seç ve SADECE JSON dön: {{"index": 0, "badge": "SÜPER FIRSAT", "caption": "2 cümle heyecanlı Instagram açıklaması ve 5 Türkçe hashtag"}} Liste: {json.dumps(available, ensure_ascii=False)}'
+    prompt = f'Aşağıdaki listeden en cazip 1 fırsatı seç ve SADECE JSON dön: {{"index": 0, "badge": "SÜPER FIRSAT", "caption": "2 cümle heyecanlı Instagram açıklaması ve 5 Türkçe hashtag"}} Liste: {json.dumps(available, ensure_ascii=False)}'
     try:
         res = client.models.generate_content(model="gemini-2.5-flash", contents=prompt)
         data = json.loads(res.text.strip().replace("```json", "").replace("```", "").strip())
         chosen = available[int(data["index"])]
         chosen["badge"] = data.get("badge", "SÜPER FIRSAT")
-        chosen["caption"] = data.get("caption", f"{chosen['title']}! #indirim #fırsat #trendyol")
+        chosen["caption"] = data.get("caption", f"{chosen['title']}! #indirim #fırsat")
         return chosen
     except Exception:
         chosen = random.choice(available)
@@ -101,7 +109,6 @@ def create_media(product):
         fh = ft = fp = ImageFont.load_default()
     draw.text((W // 2, 80), f"KUP10 İNDİRİM | {product['badge']}", fill=(255, 255, 255), font=fh, anchor="mm")
 
-    # Başlığı 2 satıra bölerek temiz yazdır
     words = product["title"].split()
     line1 = " ".join(words[:5])
     line2 = " ".join(words[5:10])
