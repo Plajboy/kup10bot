@@ -1,4 +1,4 @@
-import os, re, json, time, random, subprocess, requests
+import os, re, html, json, time, random, subprocess, requests
 from io import BytesIO
 from PIL import Image, ImageDraw, ImageFont
 from google import genai
@@ -21,43 +21,47 @@ def save_history(history):
 def scrape_products():
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-        "Accept": "text/plain"
+        "X-Return-Format": "html"
     }
     resp = requests.get(TARGET_URL, headers=headers, timeout=60)
-    text = resp.text
-    print(f"Çekilen sayfa uzunluğu: {len(text)} karakter")
-    print("--- ÖRNEK METİN BAŞLANGICI ---")
-    print(text[2000:3500])
-    print("--- ÖRNEK METİN BİTİŞİ ---")
+    raw_html = html.unescape(resp.text)
+    print(f"Çekilen HTML uzunluğu: {len(raw_html)} karakter")
 
-    # Hem trendyol hem dsmcdn geçen tüm linkleri ve görselleri esnek yakala
     products = []
     seen = set()
 
-    # Tüm https linklerini tara
-    for match in re.finditer(r'https?://[^\s\)\"\'\>]+-p-\d+[^\s\)\"\'\>]*', text):
-        clean_link = match.group(0).split("?")[0].rstrip(".,;]")
-        if clean_link in seen or "trendyol.com" not in clean_link:
+    # HTML içindeki göreceli (/urun-p-123) veya tam ürün linklerini yakala
+    for match in re.finditer(r'href=["\']((?:https?://www\.trendyol\.com)?/[^"\'\s\?]+-p-\d+)[^"\']*["\']', raw_html):
+        path = match.group(1)
+        clean_link = path if path.startswith("http") else f"https://trendyol.com{path}"
+        if clean_link in seen:
             continue
 
-        start = max(0, match.start() - 600)
-        end = min(len(text), match.end() + 600)
-        block = text[start:end]
+        # Linkin etrafındaki ürün kartı HTML bloğunu incele
+        start = max(0, match.start() - 400)
+        end = min(len(raw_html), match.end() + 2500)
+        block = raw_html[start:end]
 
-        imgs = re.findall(r'https?://[^\s\)\"\'\>]+\.(?:jpg|jpeg|png|webp)', block)
-        valid_imgs = [i for i in imgs if "dsmcdn" in i or "ty" in i]
+        # Ürün görselini bul (https://dsmcdn.com)
+        imgs = re.findall(r'https://cdn\.dsmcdn\.com/[^\s"\'<>]+\.(?:jpg|jpeg|png|webp)', block)
+        valid_imgs = [i for i in imgs if "icon" not in i and "logo" not in i and "badge" not in i]
         if not valid_imgs:
             continue
 
-        prices = re.findall(r'(\d[\d\.,]*\s*TL)', block)
-        slug = clean_link.split("/")[-1].split("-p-")[0].replace("-", " ").title()
+        # HTML etiketlerini temizleyip içindeki metin ve fiyatları çıkar
+        clean_text = re.sub(r'<[^>]+>', ' ', block)
+        clean_text = re.sub(r'\s+', ' ', clean_text)
+        prices = re.findall(r'(\d[\d\.,]*\s*TL)', clean_text)
+        if not prices:
+            continue
 
+        slug = clean_link.split("/")[-1].split("-p-")[0].replace("-", " ").title()
         seen.add(clean_link)
         products.append({
             "title": slug if len(slug) > 4 else "Trendyol Fırsat Ürünü",
             "link": clean_link,
             "img_url": valid_imgs[0],
-            "price": prices[-1] if prices else "İndirimli Fiyat",
+            "price": prices[-1],
             "old_price": prices[0] if len(prices) > 1 and prices[0] != prices[-1] else ""
         })
         if len(products) >= 20:
