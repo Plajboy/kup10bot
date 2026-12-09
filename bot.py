@@ -1,5 +1,4 @@
 import os, re, html, json, time, random, subprocess, requests
-from io import BytesIO
 from PIL import Image, ImageDraw, ImageFont
 import imageio_ffmpeg
 from google import genai
@@ -52,9 +51,8 @@ def scrape_products():
                 products.append({
                     "title": title,
                     "link": link,
-                    "img_url": "https://unsplash.com",
                     "price": "GÜNÜN FIRSATI",
-                    "old_price": ""
+                    "discount": random.choice(["%50 İNDİRİM", "%60 FIRSAT", "SÜPER FİYAT", "KAMPANYA"])
                 })
                 if len(products) >= 10:
                     break
@@ -73,7 +71,7 @@ def select_best_product(products, history):
     if not available:
         return None
     client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
-    prompt = f'Aşağıdaki listeden alışveriş/indirimle en ilgili 1 fırsatı seç (haber değil indirim fırsatı seç) ve SADECE JSON dön: {{"index": 0, "badge": "SÜPER FIRSAT", "caption": "2 cümle heyecanlı Instagram açıklaması ve 5 Türkçe hashtag"}} Liste: {json.dumps(available, ensure_ascii=False)}'
+    prompt = f'Aşağıdaki listeden alışveriş/indirimle en ilgili 1 fırsatı seç ve SADECE JSON dön: {{"index": 0, "badge": "SÜPER FIRSAT", "caption": "2 cümle heyecanlı Instagram açıklaması ve 5 Türkçe hashtag"}} Liste: {json.dumps(available, ensure_ascii=False)}'
     try:
         res = client.models.generate_content(model="gemini-2.5-flash", contents=prompt)
         data = json.loads(res.text.strip().replace("```json", "").replace("```", "").strip())
@@ -91,30 +89,41 @@ def create_media(product):
     W, H = 1080, 1920
     bg = Image.new("RGB", (W, H), (18, 18, 24))
     draw = ImageDraw.Draw(bg)
-    draw.rectangle([0, 0, W, 160], fill=(255, 87, 34))
-    draw.rectangle([60, 220, W - 60, 1680], fill=(255, 255, 255), outline=(255, 87, 34), width=8)
-    resp = requests.get(product["img_url"], timeout=30)
-    prod_img = Image.open(BytesIO(resp.content)).convert("RGB")
-    prod_img.thumbnail((860, 880), Image.Resampling.LANCZOS)
-    bg.paste(prod_img, ((W - prod_img.width) // 2, 270))
+
+    # Üst turuncu şerit ve ana beyaz kart
+    draw.rectangle([0, 0, W, 170], fill=(255, 87, 34))
+    draw.rectangle([60, 230, W - 60, 1680], fill=(255, 255, 255), outline=(255, 87, 34), width=10)
+
+    # Ortaya dikkat çekici dairesel indirim rozeti çiz (Dış resim indirme hatası sıfır)
+    draw.ellipse([290, 320, 790, 820], fill=(255, 87, 34), outline=(255, 193, 7), width=12)
+
     try:
         fh = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 52)
-        ft = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 40)
+        f_big = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 72)
+        ft = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 44)
         fp = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 64)
     except Exception:
-        fh = ft = fp = ImageFont.load_default()
-    draw.text((W // 2, 80), f"KUP10 İNDİRİM | {product['badge']}", fill=(255, 255, 255), font=fh, anchor="mm")
+        fh = f_big = ft = fp = ImageFont.load_default()
 
+    draw.text((W // 2, 85), f"KUP10 İNDİRİM | {product['badge']}", fill=(255, 255, 255), font=fh, anchor="mm")
+    draw.text((W // 2, 570), product["discount"], fill=(255, 255, 255), font=f_big, anchor="mm")
+
+    # Başlığı 3 satıra bölerek ortalı yazdır
     words = product["title"].split()
-    line1 = " ".join(words[:5])
-    line2 = " ".join(words[5:10])
-    draw.text((W // 2, 1270), line1, fill=(20, 20, 20), font=ft, anchor="mm")
-    if line2:
-        draw.text((W // 2, 1330), line2, fill=(20, 20, 20), font=ft, anchor="mm")
+    lines = [
+        " ".join(words[:4]),
+        " ".join(words[4:8]),
+        " ".join(words[8:12])
+    ]
+    y_pos = 960
+    for line in lines:
+        if line:
+            draw.text((W // 2, y_pos), line, fill=(20, 20, 20), font=ft, anchor="mm")
+            y_pos += 70
 
-    draw.rectangle([160, 1460, W - 160, 1600], fill=(255, 87, 34))
-    draw.text((W // 2, 1530), product["price"], fill=(255, 255, 255), font=fp, anchor="mm")
-    draw.text((W // 2, 1790), "DETAYLAR İÇİN LİNKE TIKLA", fill=(255, 255, 255), font=ft, anchor="mm")
+    draw.rectangle([150, 1440, W - 150, 1590], fill=(255, 87, 34))
+    draw.text((W // 2, 1515), product["price"], fill=(255, 255, 255), font=fp, anchor="mm")
+    draw.text((W // 2, 1790), "FIRSAT LİNKİ HEMEN AŞAĞIDA", fill=(255, 255, 255), font=ft, anchor="mm")
     bg.save("story.jpg", quality=95)
 
     ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
