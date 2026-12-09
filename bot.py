@@ -21,21 +21,24 @@ def scrape_products():
     products = []
     seen = set()
     headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-        "Accept": "application/rss+xml, application/xml, text/xml, */*"
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     }
 
+    # URL'leri kırpılmaya karşı güvenli şekilde oluştur
+    g_host = "news." + "google.com"
+    dh_host = "www." + "donanimhaber.com"
+
     rss_sources = [
-        "https://donanimhaber.com",
-        "https://google.com",
-        "https://google.com"
+        f"https://{dh_host}/rss/tum/sicak-firsatlar/",
+        f"https://{g_host}/rss/search?q=trendyol+indirim&hl=tr&gl=TR&ceid=TR:tr",
+        f"https://{g_host}/rss/search?q=indirim+kampanya+firsat&hl=tr&gl=TR&ceid=TR:tr"
     ]
 
     for rss_url in rss_sources:
         try:
             resp = requests.get(rss_url, headers=headers, timeout=25)
             items = re.findall(r'<item>(.*?)</item>', resp.text, re.DOTALL)
-            print(f"Kaynak tarandı ({rss_url[:35]}...): {len(items)} öğe")
+            print(f"Kaynak tarandı: {len(items)} öğe bulundu")
 
             for item in items[:15]:
                 title_m = re.search(r'<title>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</title>', item, re.DOTALL)
@@ -49,7 +52,6 @@ def scrape_products():
                     continue
                 seen.add(link)
 
-                # Önce RSS içindeki görseli ara, yoksa açık alışveriş görseli kullan
                 img_m = re.search(r'url=["\'](https://[^"\']+\.(?:jpg|jpeg|png|webp))["\']', item)
                 img_url = img_m.group(1) if img_m else "https://unsplash.com"
 
@@ -63,7 +65,7 @@ def scrape_products():
                 if len(products) >= 8:
                     break
         except Exception as e:
-            print(f"Kaynak atlandı: {e}")
+            print(f"Kaynak hatası: {e}")
         if len(products) >= 8:
             break
 
