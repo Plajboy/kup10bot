@@ -1,9 +1,8 @@
-import os, json, time, random, requests
+import os, json, time, random, subprocess, requests
 from io import BytesIO
 from PIL import Image, ImageDraw, ImageFont
 from playwright.sync_api import sync_playwright
 from google import genai
-from moviepy import ImageClip
 from instagrapi import Client
 from instagrapi.types import StoryLink
 
@@ -53,6 +52,7 @@ def scrape_products():
                     })
             except Exception: continue
         browser.close()
+    print(f"Çekilen ürün: {len(products)}")
     return products
 
 def select_best_product(products, history):
@@ -98,13 +98,15 @@ def create_media(product):
     draw.text((W // 2, 1555), product["price"], fill=(255, 255, 255), font=fp, anchor="mm")
     draw.text((W // 2, 1790), "ÜRÜNE GİTMEK İÇİN LİNKE TIKLA", fill=(255, 255, 255), font=ft, anchor="mm")
     bg.save("story.jpg", quality=95)
-    ImageClip("story.jpg").with_duration(7).write_videofile("reel.mp4", fps=24, codec="libx264", audio=False, logger=None)
+    subprocess.run(["ffmpeg", "-y", "-loop", "1", "-i", "story.jpg", "-c:v", "libx264", "-t", "7", "-pix_fmt", "yuv420p", "reel.mp4"], check=True)
     return "story.jpg", "reel.mp4"
 
 def main():
     history = load_history()
     products = scrape_products()
-    if not products: return
+    if not products:
+        print("Ürün çekilemedi.")
+        return
     chosen = select_best_product(products, history)
     if not chosen: return
     story_path, reel_path = create_media(chosen)
@@ -116,6 +118,7 @@ def main():
     cl.clip_upload(reel_path, caption=f"{chosen['caption']}\n\n🔗 Ürün Linki:\n{chosen['link']}")
     history.append(chosen["link"])
     save_history(history)
+    print("Paylaşım tamamlandı!")
 
 if __name__ == "__main__":
     main()
