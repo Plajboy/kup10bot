@@ -36,7 +36,6 @@ def scrape_products():
 
         print("Sayfa başlığı:", page.title())
 
-        # Sayfadaki ürün kartlarını ve -p- içeren ürün linklerini topla
         links = page.query_selector_all("a[href*='-p-']")
         seen_urls = set()
 
