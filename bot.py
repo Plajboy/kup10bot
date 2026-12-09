@@ -7,21 +7,15 @@ from google import genai
 HISTORY_FILE = "history.json"
 
 CATEGORIES = [
-    {"cat": "Elektronik", "q": "kablosuz kulaklık bluetooth hoparlör akıllı saat"},
-    {"cat": "Erkek Giyim", "q": "erkek mont sweatshirt spor ayakkabı"},
-    {"cat": "Kadın Giyim", "q": "kadın trençkot çanta bot elbise"},
-    {"cat": "Ev & Temizlik", "q": "robot süpürge dikey süpürge çamaşır deterjanı"},
-    {"cat": "Mutfak & Araç Gereç", "q": "airfryer kahve makinesi blender seti"},
-    {"cat": "Kişisel Bakım", "q": "parfüm saç kurutma makinesi cilt bakım"}
+    {"cat": "Elektronik", "kw": "kulaklik", "en": "wireless headphones"},
+    {"cat": "Erkek Giyim", "kw": "erkek-mont", "en": "mens winter jacket"},
+    {"cat": "Kadın Giyim", "kw": "kadin-canta", "en": "womens handbag"},
+    {"cat": "Ev & Temizlik", "kw": "robot-supurge", "en": "robot vacuum cleaner"},
+    {"cat": "Mutfak", "kw": "kahve-makinesi", "en": "coffee machine"},
+    {"cat": "Ayakkabı", "kw": "spor-ayakkabi", "en": "running sneakers"}
 ]
 
-TARGET_STORES = [
-    {"name": "Trendyol", "domain": "trendyol.com"},
-    {"name": "Hepsiburada", "domain": "hepsiburada.com"},
-    {"name": "Amazon TR", "domain": "amazon.com.tr"},
-    {"name": "n11", "domain": "n11.com"},
-    {"name": "Pazarama", "domain": "pazarama.com"}
-]
+TARGET_STORES = ["Trendyol", "Hepsiburada", "Amazon TR", "n11", "Pazarama"]
 
 def load_history():
     return json.load(open(HISTORY_FILE, "r", encoding="utf-8")) if os.path.exists(HISTORY_FILE) else []
@@ -29,63 +23,77 @@ def load_history():
 def save_history(h):
     json.dump(h[-500:], open(HISTORY_FILE, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
 
+def make_store_search_link(store_name, product_title):
+    q = requests.utils.quote(product_title[:45])
+    links = {
+        "Trendyol": f"https://trendyol.com{q}",
+        "Hepsiburada": f"https://hepsiburada.com{q}",
+        "Amazon TR": f"https://amazon.com.tr{q}",
+        "n11": f"https://n11.com{q}",
+        "Pazarama": f"https://pazarama.com{q}"
+    }
+    return links.get(store_name, f"https://trendyol.com{q}")
+
+def get_fallback_image(en_kw):
+    headers = {"User-Agent": "Kup10IndirimBot/1.0 (https://instagram.com)"}
+    api_host = "commons." + "wikimedia.org"
+    try:
+        params = {
+            "action": "query", "generator": "search",
+            "gsrsearch": f"filetype:bitmap {en_kw}", "gsrnamespace": "6",
+            "gsrlimit": "5", "prop": "imageinfo", "iiprop": "url", "iiurlwidth": "800", "format": "json"
+        }
+        res = requests.get(f"https://{api_host}/w/api.php", params=params, headers=headers, timeout=15).json()
+        for p in res.get("query", {}).get("pages", {}).values():
+            u = p.get("imageinfo", [{}])[0].get("thumburl", "")
+            if u and u.lower().endswith((".jpg", ".jpeg", ".png")):
+                ir = requests.get(u, headers=headers, timeout=12)
+                return Image.open(BytesIO(ir.content)).convert("RGB")
+    except Exception:
+        pass
+    return None
+
 def scrape_catalog_products():
     products, seen = [], set()
-    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"}
     r_host = "r." + "jina.ai"
     cimri_host = "www." + "cimri.com"
-
     chosen_cat = random.choice(CATEGORIES)
     chosen_store = random.choice(TARGET_STORES)
-    print(f"Taranan kategori: {chosen_cat['cat']} | Hedef Mağaza: {chosen_store['name']}")
+    print(f"Kategori: {chosen_cat['cat']} | Mağaza: {chosen_store}")
 
-    # 1. Cimri açık ürün kataloğundan gerçek ürün adı, fotoğrafı, TL fiyatı ve mağaza linkini çek
     try:
-        q_slug = requests.utils.quote(chosen_cat["q"].split()[0])
-        url = f"https://{r_host}/https://{cimri_host}/arama?q={q_slug}"
+        url = f"https://{r_host}/https://{cimri_host}/{chosen_cat['kw']}"
         resp = requests.get(url, headers={"X-Return-Format": "html"}, timeout=35)
         raw = html.unescape(resp.text)
 
-        # Ürün kartlarını ve cdn.cimri.io yüksek çözünürlüklü ürün görsellerini yakala
-        for m in re.finditer(r'https://cdn\.cimri\.io/image/[^\s"\'<>]+\.(?:jpg|jpeg|png|webp)', raw):
-            img_u = m.group(0)
-            if "logo" in img_u or "icon" in img_u or img_u in seen:
+        # Sayfadaki tüm fiyat bloklarını (TL) bul ve etrafındaki gerçek ürün adı + görselini çıkar
+        for m in re.finditer(r'(\d{1,3}(?:\.\d{3})*(?:,\d{2})?\s*TL)', raw):
+            price_str = m.group(1).strip()
+            block = raw[max(0, m.start() - 1200):min(len(raw), m.end() + 400)]
+
+            # Ürün adı (alt, title veya h3/h2 etiketi içinden)
+            title_m = re.search(r'(?:alt|title)=["\']([^"\']{10,85})["\']', block) or \
+                      re.search(r'<h[23][^>]*>([^<]{10,85})</h[23]>', block)
+            if not title_m: continue
+            title = re.sub(r'\s+', ' ', title_m.group(1)).strip()
+            if title in seen or any(w in title.lower() for w in ["cimri", "logo", "ikon", "banner"]):
                 continue
 
-            block = raw[max(0, m.start() - 600):min(len(raw), m.end() + 1200)]
-            clean_txt = re.sub(r'\s+', ' ', re.sub(r'<[^>]+>', ' ', block)).strip()
+            # Ürün görseli (http ile başlayan jpg/png/webp)
+            imgs = re.findall(r'https://[^\s"\'<>]+\.(?:jpg|jpeg|png|webp)', block)
+            valid_imgs = [i for i in imgs if not any(x in i.lower() for x in ["logo", "icon", "sprite", "svg", "badge"])]
 
-            prices = re.findall(r'(\d[\d\.,]*\s*TL)', clean_txt)
-            if not prices:
-                continue
-
-            # Alt veya title etiketinden ürün adını al
-            alt_m = re.search(r'alt=["\']([^"\']{8,90})["\']', block)
-            title = alt_m.group(1).strip() if alt_m else f"{chosen_cat['cat']} Fırsat Ürünü"
-            if title in seen or len(title) < 6:
-                continue
-
-            # Doğrudan mağazada o ürünün arama/satın alma linkini oluştur (Her zaman %100 çalışır ve ürüne gider)
-            q_prod = requests.utils.quote(title[:50])
-            store_links = {
-                "Trendyol": f"https://trendyol.com{q_prod}",
-                "Hepsiburada": f"https://hepsiburada.com{q_prod}",
-                "Amazon TR": f"https://amazon.com.tr{q_prod}",
-                "n11": f"https://n11.com{q_prod}",
-                "Pazarama": f"https://pazarama.com{q_prod}"
-            }
-
-            seen.add(img_u)
             seen.add(title)
             products.append({
-                "store": chosen_store["name"],
+                "store": chosen_store,
                 "category": chosen_cat["cat"],
+                "en_kw": chosen_cat["en"],
                 "title": title,
-                "link": store_links[chosen_store["name"]],
-                "img_url": img_u,
-                "price": prices[0]
+                "link": make_store_search_link(chosen_store, title),
+                "img_url": valid_imgs[0] if valid_imgs else "",
+                "price": price_str
             })
-            if len(products) >= 8:
+            if len(products) >= 10:
                 break
     except Exception as e:
         print("Katalog tarama uyarısı:", e)
@@ -161,11 +169,21 @@ def create_media(product):
     draw.rounded_rectangle([65, 390, W - 65, 1340], radius=55, fill=(255, 255, 255))
     draw.rounded_rectangle([180, 445, W - 180, 960], radius=30, fill=(244, 244, 246))
 
-    # Ürünün kendi gerçek fotoğrafını orta beyaz çerçeveye yerleştir
-    r = requests.get(product["img_url"], headers={"User-Agent": "Mozilla/5.0"}, timeout=20)
-    prod_img = Image.open(BytesIO(r.content)).convert("RGB")
-    prod_img.thumbnail((680, 490), Image.Resampling.LANCZOS)
-    bg.paste(prod_img, ((W - prod_img.width) // 2, 445 + (515 - prod_img.height) // 2))
+    prod_img = None
+    if product.get("img_url"):
+        try:
+            r = requests.get(product["img_url"], headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
+            im = Image.open(BytesIO(r.content)).convert("RGB")
+            if im.width >= 120 and im.height >= 120:
+                prod_img = im
+        except Exception:
+            pass
+    if not prod_img:
+        prod_img = get_fallback_image(product["en_kw"])
+
+    if prod_img:
+        prod_img.thumbnail((680, 490), Image.Resampling.LANCZOS)
+        bg.paste(prod_img, ((W - prod_img.width) // 2, 445 + (515 - prod_img.height) // 2))
 
     words = product["short_title"].split()
     draw.text((W // 2, 1020), " ".join(words[:4]), fill=(30, 30, 35), font=ftitle, anchor="mm")
