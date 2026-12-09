@@ -1,6 +1,5 @@
-playwright
 google-genai
 Pillow
-moviepy
+imageio-ffmpeg
 instagrapi
 requests
