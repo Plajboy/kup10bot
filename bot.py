@@ -90,11 +90,8 @@ def create_media(product):
     bg = Image.new("RGB", (W, H), (18, 18, 24))
     draw = ImageDraw.Draw(bg)
 
-    # Üst turuncu şerit ve ana beyaz kart
     draw.rectangle([0, 0, W, 170], fill=(255, 87, 34))
     draw.rectangle([60, 230, W - 60, 1680], fill=(255, 255, 255), outline=(255, 87, 34), width=10)
-
-    # Ortaya dikkat çekici dairesel indirim rozeti çiz (Dış resim indirme hatası sıfır)
     draw.ellipse([290, 320, 790, 820], fill=(255, 87, 34), outline=(255, 193, 7), width=12)
 
     try:
@@ -108,13 +105,8 @@ def create_media(product):
     draw.text((W // 2, 85), f"KUP10 İNDİRİM | {product['badge']}", fill=(255, 255, 255), font=fh, anchor="mm")
     draw.text((W // 2, 570), product["discount"], fill=(255, 255, 255), font=f_big, anchor="mm")
 
-    # Başlığı 3 satıra bölerek ortalı yazdır
     words = product["title"].split()
-    lines = [
-        " ".join(words[:4]),
-        " ".join(words[4:8]),
-        " ".join(words[8:12])
-    ]
+    lines = [" ".join(words[:4]), " ".join(words[4:8]), " ".join(words[8:12])]
     y_pos = 960
     for line in lines:
         if line:
@@ -141,10 +133,12 @@ def main():
     print("Seçilen fırsat:", chosen["title"])
     story_path, reel_path = create_media(chosen)
     print("Görsel ve Reels oluşturuldu!")
+
     cl = Client()
-    cl.delay_range = [2, 5]
-    cl.login(os.environ["IG_USERNAME"], os.environ["IG_PASSWORD"])
-    print("Instagram girişi başarılı!")
+    cl.delay_range = [3, 6]
+    cl.login_by_sessionid(os.environ["IG_SESSIONID"])
+    print("Instagram oturum girişi başarılı!")
+
     cl.photo_upload_to_story(story_path, links=[StoryLink(webUri=chosen["link"], x=0.5, y=0.88, width=0.6, height=0.08)])
     print("Hikaye paylaşıldı!")
     time.sleep(5)
