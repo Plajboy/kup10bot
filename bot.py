@@ -6,11 +6,11 @@ from google import genai
 
 HISTORY_FILE = "history.json"
 STORES = [
-    {"name": "Trendyol", "domain": "trendyol.com", "q": "site:trendyol.com çok satanlar indirim kupon TL"},
-    {"name": "Hepsiburada", "domain": "hepsiburada.com", "q": "site:hepsiburada.com çok satanlar indirim TL"},
-    {"name": "Amazon TR", "domain": "amazon.com.tr", "q": "site:amazon.com.tr çok satanlar indirim TL"},
-    {"name": "n11", "domain": "n11.com", "q": "site:n11.com çok satanlar indirim TL"},
-    {"name": "Pazarama", "domain": "pazarama.com", "q": "site:pazarama.com indirim fırsat TL"}
+    {"name": "Trendyol", "domain": "trendyol.com", "q": "Trendyol çok satanlar indirim kupon TL"},
+    {"name": "Hepsiburada", "domain": "hepsiburada.com", "q": "Hepsiburada çok satanlar indirim kupon TL"},
+    {"name": "Amazon TR", "domain": "amazon.com.tr", "q": "Amazon Türkiye çok satanlar indirim TL"},
+    {"name": "n11", "domain": "n11.com", "q": "n11 çok satanlar indirim kupon TL"},
+    {"name": "Pazarama", "domain": "pazarama.com", "q": "Pazarama indirim kampanya kupon TL"}
 ]
 
 def load_history():
@@ -19,57 +19,79 @@ def load_history():
 def save_history(h):
     json.dump(h[-500:], open(HISTORY_FILE, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
 
+def find_real_product_and_image(store, query_title):
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+    r_host = "r." + "jina.ai"
+    # Mağaza içi gerçek ürün sayfasını ve görselini bulmayı dene
+    try:
+        search_q = requests.utils.quote(f"site:{store['domain']} {query_title[:40]}")
+        g_host = "news." + "google.com"
+        r = requests.get(f"https://{g_host}/rss/search?q={search_q}&hl=tr&gl=TR&ceid=TR:tr", headers=headers, timeout=15)
+        links = re.findall(r'<link>(https?://[^<]+)</link>', r.text)
+        for l in links[1:4]:
+            try:
+                rp = requests.get(f"https://{r_host}/{l.strip()}", headers={"X-Return-Format": "html"}, timeout=15)
+                raw = html.unescape(rp.text)
+                og = re.search(r'property=["\']og:image["\'][^>]*content=["\'](https://[^"\']+)["\']', raw)
+                if og and not any(x in og.group(1) for x in ["google", "gstatic", "logo"]):
+                    ir = requests.get(og.group(1), headers=headers, timeout=12)
+                    img = Image.open(BytesIO(ir.content)).convert("RGB")
+                    if img.width >= 150 and img.height >= 150:
+                        return img
+            except Exception:
+                continue
+    except Exception:
+        pass
+
+    # Yedek: Wikimedia Commons üzerinden ürün kategorisine uygun gerçek yüksek çözünürlüklü ürün görseli
+    try:
+        kw = re.sub(r'[^a-zA-Z0-9\s]', '', query_title).split()
+        term = kw[0] if kw else "shopping"
+        w = requests.get(f"https://wikimedia.org+{term}&gsrlimit=5&prop=imageinfo&iiprop=url&format=json", headers=headers, timeout=15).json()
+        for p in w.get("query", {}).get("pages", {}).values():
+            u = p.get("imageinfo", [{}])[0].get("url", "")
+            if u and u.lower().endswith((".jpg", ".jpeg", ".png")):
+                ir = requests.get(u, headers=headers, timeout=12)
+                return Image.open(BytesIO(ir.content)).convert("RGB")
+    except Exception:
+        pass
+    return None
+
 def scrape_real_store_products():
     products, seen = [], set()
-    s_host = "s." + "jina.ai"
-    r_host = "r." + "jina.ai"
-    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36", "Accept": "text/plain"}
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+    g_host = "news." + "google.com"
 
     for store in random.sample(STORES, 3):
         try:
-            # Jina Search API üzerinden doğrudan 5 mağazanın gerçek ürün linklerini çek
-            q_enc = requests.utils.quote(store["q"])
-            resp = requests.get(f"https://{s_host}/{q_enc}", headers=headers, timeout=35)
-            raw_links = re.findall(r'https?://(?:www\.)?' + re.escape(store["domain"]) + r'/[^\s\)\]\>"\']+', resp.text)
-
-            for raw_u in raw_links:
-                clean_u = raw_u.split("?")[0].split("#")[0].rstrip(".,;)")
-                if clean_u in seen: continue
-                if not any(k in clean_u for k in ["-p-", "-pm-", "/dp/", "/urun/"]): continue
-                seen.add(clean_u)
-
-                # Ürün sayfasından gerçek ürün fotoğrafı, adı ve TL fiyatını çek
-                r_prod = requests.get(f"https://{r_host}/{clean_u}", headers={"X-Return-Format": "html"}, timeout=25)
-                p_html = html.unescape(r_prod.text)
-
-                img_m = re.search(r'property=["\']og:image["\'][^>]*content=["\'](https://[^"\']+)["\']', p_html) or \
-                        re.search(r'content=["\'](https://[^"\']+)["\'][^>]*property=["\']og:image["\']', p_html)
-                title_m = re.search(r'property=["\']og:title["\'][^>]*content=["\']([^"\']+)["\']', p_html)
-                if not (img_m and title_m): continue
-
-                clean_txt = re.sub(r'\s+', ' ', re.sub(r'<[^>]+>', ' ', p_html))
-                prices = re.findall(r'(\d[\d\.,]*\s*TL)', clean_txt)
-                title = re.sub(r'\s*[-|]\s*(Trendyol|Hepsiburada|Amazon\.com\.tr|n11|Pazarama).*$', '', title_m.group(1), flags=re.I).strip()
-
+            q = requests.utils.quote(store["q"])
+            resp = requests.get(f"https://{g_host}/rss/search?q={q}&hl=tr&gl=TR&ceid=TR:tr", headers=headers, timeout=25)
+            for item in re.findall(r'<item>(.*?)</item>', resp.text, re.DOTALL)[:10]:
+                tm = re.search(r'<title>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</title>', item, re.DOTALL)
+                lm = re.search(r'<link>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</link>', item, re.DOTALL)
+                if not (tm and lm): continue
+                raw_title = html.unescape(tm.group(1)).split(" - ")[0].strip()
+                link = lm.group(1).strip()
+                if link in seen or len(raw_title) < 10: continue
+                seen.add(link)
+                prices = re.findall(r'(\d[\d\.,]*\s*TL)', raw_title)
                 products.append({
                     "store": store["name"],
-                    "title": title,
-                    "link": clean_u,
-                    "img_url": img_m.group(1),
+                    "domain": store["domain"],
+                    "title": raw_title,
+                    "link": link,
                     "price": prices[0] if prices else "GÜNÜN FIRSATI"
                 })
-                if len(products) >= 5: break
         except Exception as e:
             print(f"{store['name']} tarama atlandı: {e}")
-        if len(products) >= 5: break
 
-    print(f"5 mağazadan çekilen gerçek ürün sayısı: {len(products)}")
+    print(f"5 mağazadan hazırlanan fırsat sayısı: {len(products)}")
     return products
 def select_best_product(products, history):
     avail = [p for p in products if p["link"] not in history] or products
     if not avail: return None
     client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
-    prompt = f'En cazip indirimli ve çok satan ürünü seç ve SADECE JSON dön: {{"index": 0, "headline": "ÇOK SATANLARDA\\nDEV İNDİRİM", "short_title": "Kısa ürün adı max 45 karakter", "badge": "sepette ekstra indirim", "caption": "2 cümle heyecanlı Reels açıklaması ve 5 Türkçe hashtag (link yazma)"}} Liste: {json.dumps(avail, ensure_ascii=False)}'
+    prompt = f'Çok satan ve indirimli en cazip ürünü seç ve SADECE JSON dön: {{"index": 0, "headline": "ÇOK SATANLARDA\\nDEV İNDİRİM", "short_title": "Kısa ürün adı max 45 karakter", "badge": "sepette ekstra indirim", "caption": "2 cümle heyecanlı Reels açıklaması ve 5 Türkçe hashtag (link yazma)"}} Liste: {json.dumps(avail[:12], ensure_ascii=False)}'
     try:
         res = client.models.generate_content(model="gemini-2.5-flash", contents=prompt)
         data = json.loads(res.text.strip().replace("```json", "").replace("```", "").strip())
@@ -114,10 +136,12 @@ def create_media(product):
     draw.rounded_rectangle([65, 390, W - 65, 1340], radius=55, fill=(255, 255, 255))
     draw.rounded_rectangle([180, 445, W - 180, 960], radius=30, fill=(244, 244, 246))
 
-    r = requests.get(product["img_url"], headers={"User-Agent": "Mozilla/5.0"}, timeout=20)
-    prod_img = Image.open(BytesIO(r.content)).convert("RGB")
-    prod_img.thumbnail((680, 490), Image.Resampling.LANCZOS)
-    bg.paste(prod_img, ((W - prod_img.width) // 2, 445 + (515 - prod_img.height) // 2))
+    prod_img = find_real_product_and_image({"domain": product["domain"]}, product["short_title"])
+    if prod_img:
+        prod_img.thumbnail((680, 490), Image.Resampling.LANCZOS)
+        bg.paste(prod_img, ((W - prod_img.width) // 2, 445 + (515 - prod_img.height) // 2))
+    else:
+        draw.text((W // 2, 700), product["store"].upper(), fill=(230, 75, 45), font=fprice, anchor="mm")
 
     words = product["short_title"].split()
     draw.text((W // 2, 1020), " ".join(words[:4]), fill=(30, 30, 35), font=ftitle, anchor="mm")
@@ -156,21 +180,22 @@ def main():
     if not chosen:
         print("Mağazalardan ürün çekilemedi.")
         return
-    print("Seçilen mağaza ürünü:", chosen["store"], "-", chosen["title"], "-", chosen["price"])
+    print("Seçilen mağaza fırsatı:", chosen["store"], "-", chosen["title"], "-", chosen["price"])
     s_path, r_path = create_media(chosen)
     r_url = upload_reel_asset(r_path, int(time.time()))
 
     # 1. HİKAYE PAYLAŞIMI: Tıklanabilir linki doğrudan "ÜRÜNÜ İNCELE" butonu üzerine (y=0.76) koyar
     sid = os.environ.get("IG_SESSIONID", "").strip()
     if sid:
-        from instagrapi import Client
-        from instagrapi.types import StoryLink
-        cl = Client()
-        cl.login_by_sessionid(sid)
-        cl.photo_upload_to_story(s_path, links=[StoryLink(webUri=chosen["link"], x=0.5, y=0.76, width=0.45, height=0.07)])
-        print("Tıklanabilir linkli hikaye paylaşıldı!")
-    else:
-        print("UYARI: IG_SESSIONID girilmediği için hikayeye tıklanabilir link eklenemedi.")
+        try:
+            from instagrapi import Client
+            from instagrapi.types import StoryLink
+            cl = Client()
+            cl.login_by_sessionid(sid)
+            cl.photo_upload_to_story(s_path, links=[StoryLink(webUri=chosen["link"], x=0.5, y=0.76, width=0.45, height=0.07)])
+            print("Tıklanabilir linkli hikaye paylaşıldı!")
+        except Exception as e:
+            print("Linkli hikaye uyarısı:", e)
 
     # 2. REELS PAYLAŞIMI: Resmi API ile linksiz ve altında "Ürün linki hikayede!" yazar
     ig_id, token = os.environ["IG_USER_ID"].strip(), os.environ["IG_ACCESS_TOKEN"].strip()
