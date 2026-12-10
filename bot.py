@@ -17,19 +17,31 @@ from google import genai
 
 from publisher import publish_instagram_media
 
+
 HISTORY_FILE = Path("history.json")
+
 USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
+
 MAX_HTML_BYTES = 3_000_000
 MAX_IMAGE_BYTES = 8_000_000
 MIN_DISCOUNT_PERCENT = 10
 
 PRODUCT_TOPICS = [
-    "kablosuz kulaklık", "robot süpürge", "akıllı saat", "kahve makinesi",
-    "airfryer", "yürüyüş bandı", "spor ayakkabı", "kadın çanta",
-    "erkek mont", "saç kurutma makinesi", "blender seti", "dikey süpürge",
+    "kablosuz kulaklık",
+    "robot süpürge",
+    "akıllı saat",
+    "kahve makinesi",
+    "airfryer",
+    "yürüyüş bandı",
+    "spor ayakkabı",
+    "kadın çanta",
+    "erkek mont",
+    "saç kurutma makinesi",
+    "blender seti",
+    "dikey süpürge",
 ]
 
 STORE_DOMAINS = {
@@ -41,9 +53,16 @@ STORE_DOMAINS = {
 }
 
 IMAGE_DOMAINS = (
-    "trendyol.com", "dsmcdn.com", "hepsiburada.com", "hepsiburada.net",
-    "amazon.com.tr", "media-amazon.com", "ssl-images-amazon.com",
-    "n11.com", "n11scdn.akamaized.net", "pazarama.com",
+    "trendyol.com",
+    "dsmcdn.com",
+    "hepsiburada.com",
+    "hepsiburada.net",
+    "amazon.com.tr",
+    "media-amazon.com",
+    "ssl-images-amazon.com",
+    "n11.com",
+    "n11scdn.akamaized.net",
+    "pazarama.com",
 )
 
 PRODUCT_URL_RE = re.compile(
@@ -56,7 +75,11 @@ PRODUCT_URL_RE = re.compile(
     r")",
     re.I,
 )
-BESTSELLER_RE = re.compile(r"\b(çok satan|en çok satan|bestseller)\b", re.I)
+
+BESTSELLER_RE = re.compile(
+    r"\b(çok satan|en çok satan|bestseller)\b",
+    re.I,
+)
 
 
 class SkipProduct(Exception):
@@ -72,6 +95,7 @@ class AnchorParser(HTMLParser):
         if tag.lower() == "a":
             attr_map = dict(attrs)
             href = attr_map.get("href")
+
             if href:
                 self.hrefs.append(html.unescape(href))
 
@@ -79,7 +103,10 @@ class AnchorParser(HTMLParser):
 def domain_allowed(url, domains):
     try:
         host = (urlsplit(url).hostname or "").lower().rstrip(".")
-        return any(host == domain or host.endswith("." + domain) for domain in domains)
+        return any(
+            host == domain or host.endswith("." + domain)
+            for domain in domains
+        )
     except ValueError:
         return False
 
@@ -94,7 +121,9 @@ def safe_get(url, allowed_domains, max_bytes, timeout=20):
             urlsplit(current_url).scheme != "https"
             or not domain_allowed(current_url, allowed_domains)
         ):
-            raise ValueError("URL HTTPS değil veya izinli alan adında değil")
+            raise ValueError(
+                "URL HTTPS değil veya izinli alan adında değil"
+            )
 
         response = requests.get(
             current_url,
@@ -107,8 +136,10 @@ def safe_get(url, allowed_domains, max_bytes, timeout=20):
         if response.is_redirect or response.is_permanent_redirect:
             location = response.headers.get("Location")
             response.close()
+
             if not location:
                 raise ValueError("Yönlendirme adresi eksik")
+
             current_url = urljoin(current_url, location)
             continue
 
@@ -118,7 +149,9 @@ def safe_get(url, allowed_domains, max_bytes, timeout=20):
         for chunk in response.iter_content(64 * 1024):
             if not chunk:
                 continue
+
             content.extend(chunk)
+
             if len(content) > max_bytes:
                 response.close()
                 raise ValueError("İçerik boyut sınırını aşıyor")
@@ -164,6 +197,7 @@ def parse_turkish_money(value):
         return float(value)
 
     text = re.sub(r"[^\d,.]", "", str(value or ""))
+
     if not text:
         return None
 
@@ -176,6 +210,7 @@ def parse_turkish_money(value):
         text = text.replace(".", "").replace(",", ".")
     elif "." in text:
         left, right = text.rsplit(".", 1)
+
         if len(right) == 3:
             text = left + right
 
@@ -209,7 +244,11 @@ def extract_meta(raw, names):
         for match in re.finditer(attr_pattern, tag):
             key = match.group(1).lower()
             value = next(
-                (part for part in match.groups()[1:] if part is not None),
+                (
+                    part
+                    for part in match.groups()[1:]
+                    if part is not None
+                ),
                 "",
             )
             attrs[key] = html.unescape(value)
@@ -234,6 +273,7 @@ def extract_prices_from_jsonld(raw):
         if isinstance(node, dict):
             if "price" in node:
                 value = parse_turkish_money(node.get("price"))
+
                 if value and value > 0:
                     prices.append(value)
 
@@ -260,14 +300,22 @@ def extract_prices_from_jsonld(raw):
 
 def extract_current_price(raw):
     prices = extract_prices_from_jsonld(raw)
+
     if prices:
         return min(prices)
 
     meta_value = extract_meta(
         raw,
-        {"product:price:amount", "og:price:amount", "price", "itemprop:price"},
+        {
+            "product:price:amount",
+            "og:price:amount",
+            "price",
+            "itemprop:price",
+        },
     )
+
     parsed = parse_turkish_money(meta_value)
+
     if parsed and parsed > 0:
         return parsed
 
@@ -279,8 +327,10 @@ def extract_current_price(raw):
 
     for pattern in patterns:
         match = re.search(pattern, raw, re.I)
+
         if match:
             parsed = parse_turkish_money(match.group(1))
+
             if parsed and parsed > 0:
                 return parsed
 
@@ -294,6 +344,7 @@ def extract_previous_price(raw, current_price):
 
     for fragment in re.findall(struck_pattern, raw, re.I | re.S):
         value = parse_turkish_money(clean_text(fragment))
+
         if value and value > current_price:
             old_prices.append(value)
 
@@ -306,6 +357,7 @@ def extract_previous_price(raw, current_price):
     for pattern in explicit_patterns:
         for value_text in re.findall(pattern, raw, re.I):
             value = parse_turkish_money(value_text)
+
             if value and value > current_price:
                 old_prices.append(value)
 
@@ -318,10 +370,14 @@ def extract_previous_price(raw, current_price):
 
     for fragment in re.findall(marked_pattern, raw, re.I | re.S):
         value = parse_turkish_money(clean_text(fragment))
+
         if value and value > current_price:
             old_prices.append(value)
 
-    return min(old_prices) if old_prices else None
+    if old_prices:
+        return min(old_prices)
+
+    return None
 
 
 def decode_bing_url(url):
@@ -348,33 +404,111 @@ def decode_bing_url(url):
 
 
 def search_product_urls(store_domain, topic):
-    response = requests.get(
-        "https://www.bing.com/search",
-        params={"q": f"site:{store_domain} {topic}"},
-        headers={"User-Agent": USER_AGENT},
-        timeout=20,
-    )
-    response.raise_for_status()
-    raw = html.unescape(response.text)
+    providers = [
+        (
+            "Bing",
+            "https://www.bing.com/search",
+            {"q": f"site:{store_domain} {topic}"},
+        ),
+        (
+            "DuckDuckGo",
+            "https://html.duckduckgo.com/html/",
+            {"q": f"site:{store_domain} {topic}"},
+        ),
+    ]
 
-    parser = AnchorParser()
-    parser.feed(raw)
-    urls = []
+    found_urls = []
 
-    for href in parser.hrefs:
-        candidate = decode_bing_url(
-            urljoin("https://www.bing.com", href)
-        )
-        match = PRODUCT_URL_RE.search(candidate)
+    for provider_name, endpoint, params in providers:
+        try:
+            response = requests.get(
+                endpoint,
+                params=params,
+                headers={
+                    "User-Agent": USER_AGENT,
+                    "Accept-Language": "tr-TR,tr;q=0.9,en;q=0.8",
+                },
+                timeout=20,
+            )
+            response.raise_for_status()
+            raw = html.unescape(response.text)
 
-        if match:
-            urls.append(match.group(0).rstrip(".,);]"))
+            parser = AnchorParser()
+            parser.feed(raw)
+            candidates = list(parser.hrefs)
+            candidates.extend(PRODUCT_URL_RE.findall(raw))
 
-    # Sonuç HTML'ine doğrudan yazılmış ürün URL'leri için yedek tarama.
-    for candidate in PRODUCT_URL_RE.findall(raw):
-        urls.append(candidate.rstrip(".,);]"))
+            for href in candidates:
+                candidate = urljoin(endpoint, href)
+                parsed = urlsplit(candidate)
+                host = (parsed.hostname or "").lower()
 
-    return list(dict.fromkeys(urls))
+                # DuckDuckGo adresleri çoğunlukla uddg parametresinde taşır.
+                if "duckduckgo.com" in host:
+                    target = parse_qs(parsed.query).get("uddg", [""])[0]
+
+                    if target:
+                        candidate = unquote(target)
+
+                # Bing adresleri yönlendirme veya base64 u= parametresi olabilir.
+                candidate = decode_bing_url(candidate)
+                candidate = html.unescape(candidate).replace("&amp;", "&")
+
+                match = PRODUCT_URL_RE.search(candidate)
+
+                if match:
+                    product_url = match.group(0).rstrip(".,);]")
+
+                    if domain_allowed(product_url, (store_domain,)):
+                        found_urls.append(product_url)
+                        continue
+
+                final = urlsplit(candidate)
+                path = final.path.lower()
+
+                if not domain_allowed(candidate, (store_domain,)):
+                    continue
+
+                looks_like_product = (
+                    "/dp/" in path
+                    or "/gp/product/" in path
+                    or "/urun/" in path
+                    or "-p-" in path
+                    or "-pm-" in path
+                )
+
+                if looks_like_product:
+                    found_urls.append(candidate.split("#", 1)[0])
+
+            found_urls = list(dict.fromkeys(found_urls))
+
+            print(
+                f"    {provider_name}: HTTP {response.status_code}, "
+                f"{len(found_urls)} ürün URL'si"
+            )
+
+            if found_urls:
+                break
+
+            page_title = re.search(
+                r"<title[^>]*>(.*?)</title>",
+                raw,
+                re.I | re.S,
+            )
+
+            if page_title:
+                print(
+                    f"    {provider_name} sayfa başlığı: "
+                    f"{clean_text(page_title.group(1))[:120]}"
+                )
+
+        except requests.RequestException as exc:
+            print(
+                f"    {provider_name} arama isteği başarısız: "
+                f"{type(exc).__name__}: {str(exc)[:160]}"
+            )
+
+    return list(dict.fromkeys(found_urls))
 
 
 def extract_product(url, store):
@@ -390,6 +524,7 @@ def extract_product(url, store):
 
     if not title:
         raise SkipProduct("ürün başlığı meta etiketinde yok")
+
     if not image_url:
         raise SkipProduct("ürün görseli meta etiketinde yok")
 
@@ -405,17 +540,23 @@ def extract_product(url, store):
         raise SkipProduct("başlık çok kısa")
 
     current_price = extract_current_price(raw)
+
     if not current_price:
         raise SkipProduct("güncel fiyat bulunamadı")
 
     previous_price = extract_previous_price(raw, current_price)
+
     if not previous_price:
-        raise SkipProduct("ürün sayfasında karşılaştırılabilir eski fiyat yok")
+        raise SkipProduct(
+            "ürün sayfasında karşılaştırılabilir eski fiyat yok"
+        )
 
     discount = (previous_price - current_price) / previous_price * 100
+
     if discount < MIN_DISCOUNT_PERCENT:
         raise SkipProduct(
-            f"indirim %{discount:.1f}; alt sınır %{MIN_DISCOUNT_PERCENT}"
+            f"indirim %{discount:.1f}; "
+            f"alt sınır %{MIN_DISCOUNT_PERCENT}"
         )
 
     # “Çok satan” ifadesi şart değil; varsa seçimde tercih edilir.
@@ -424,6 +565,7 @@ def extract_product(url, store):
 
     if not image_url.startswith("https://"):
         raise SkipProduct("görsel URL'si HTTPS değil")
+
     if not domain_allowed(image_url, IMAGE_DOMAINS):
         raise SkipProduct("görsel URL'si izinli hostta değil")
 
@@ -444,6 +586,7 @@ def extract_product(url, store):
 
         if image.width < 150 or image.height < 150:
             raise SkipProduct("görsel çözünürlüğü düşük")
+
         if image.width * image.height > 25_000_000:
             raise SkipProduct("görsel piksel sınırını aşıyor")
 
@@ -474,6 +617,7 @@ def find_candidates(history):
         "accepted": 0,
         "skip": {},
     }
+
     topics = random.sample(
         PRODUCT_TOPICS,
         min(3, len(PRODUCT_TOPICS)),
@@ -510,23 +654,31 @@ def find_candidates(history):
                         if product["sales_signal"]
                         else "sayfada satış sinyali yok"
                     )
+
                     print(
-                        f"    ADAY: %{product['discount']} indirim; {signal}"
+                        f"    ADAY: %{product['discount']} indirim; "
+                        f"{signal}"
                     )
 
                 except SkipProduct as exc:
                     reason = str(exc)
-                    counts["skip"][reason] = counts["skip"].get(reason, 0) + 1
+                    counts["skip"][reason] = (
+                        counts["skip"].get(reason, 0) + 1
+                    )
                     print(f"    ATLANDI: {reason}")
 
                 except requests.RequestException as exc:
                     reason = f"istek başarısız: {type(exc).__name__}"
-                    counts["skip"][reason] = counts["skip"].get(reason, 0) + 1
+                    counts["skip"][reason] = (
+                        counts["skip"].get(reason, 0) + 1
+                    )
                     print(f"    ATLANDI: {reason}")
 
                 except Exception as exc:
                     reason = f"beklenmeyen hata: {type(exc).__name__}"
-                    counts["skip"][reason] = counts["skip"].get(reason, 0) + 1
+                    counts["skip"][reason] = (
+                        counts["skip"].get(reason, 0) + 1
+                    )
                     print(f"    ATLANDI: {reason}")
 
                 time.sleep(1)
@@ -540,6 +692,7 @@ def find_candidates(history):
 
     if counts["skip"]:
         print("Atlama nedenleri:")
+
         for reason, count in sorted(
             counts["skip"].items(),
             key=lambda item: -item[1],
@@ -557,11 +710,16 @@ def make_copy(product):
             f"%{product['discount']} fiyat farkı görünüyor. "
             "Güncel koşulları ürün sayfasından kontrol edebilirsin."
         ),
-        "hashtags": "#indirim #fırsat #alışveriş #ürünönerisi #tanıtım",
+        "hashtags": (
+            "#indirim #fırsat #alışveriş "
+            "#ürünönerisi #tanıtım"
+        ),
     }
 
     try:
-        client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
+        client = genai.Client(
+            api_key=os.environ["GEMINI_API_KEY"]
+        )
 
         prompt = f"""
 Sadece JSON ver. Türkçe yaz.
@@ -590,13 +748,13 @@ hashtags: En fazla 8 Türkçe hashtag; #tanıtım dahil olsun.
             .strip()
         )
 
-        headline = clean_text(data.get("headline", ""))[:60]
-        caption = clean_text(data.get("caption", ""))[:500]
+        headline = clean_text(
+            data.get("headline", "")
+        )[:60] or fallback["headline"]
 
-        if not headline:
-            headline = fallback["headline"]
-        if not caption:
-            caption = fallback["caption"]
+        caption = clean_text(
+            data.get("caption", "")
+        )[:500] or fallback["caption"]
 
         hashtags = " ".join(
             re.findall(
@@ -607,13 +765,18 @@ hashtags: En fazla 8 Türkçe hashtag; #tanıtım dahil olsun.
 
         if not hashtags:
             hashtags = fallback["hashtags"]
+
         if "#tanıtım" not in hashtags.lower():
             hashtags += " #tanıtım"
 
         return headline, caption, hashtags
 
     except Exception as exc:
-        print(f"Gemini metin üretimi atlandı: {type(exc).__name__}")
+        print(
+            f"Gemini metin üretimi atlandı: "
+            f"{type(exc).__name__}"
+        )
+
         return (
             fallback["headline"],
             fallback["caption"],
@@ -635,8 +798,10 @@ def fit_font(draw, text, max_width, size, minimum=24):
 
     while current_size > minimum:
         font = load_font(current_size)
+
         if draw.textbbox((0, 0), text, font=font)[2] <= max_width:
             return font
+
         current_size -= 2
 
     return load_font(minimum)
@@ -660,9 +825,13 @@ def make_media(product, headline):
             color_a, color_b = middle, bottom
 
         color = tuple(
-            int(color_a[i] + (color_b[i] - color_a[i]) * ratio)
+            int(
+                color_a[i]
+                + (color_b[i] - color_a[i]) * ratio
+            )
             for i in range(3)
         )
+
         draw.line((0, y, width, y), fill=color)
 
     draw.rounded_rectangle(
@@ -706,13 +875,21 @@ def make_media(product, headline):
     )
 
     product_image = product["image"].copy()
-    product_image.thumbnail((690, 500), Image.Resampling.LANCZOS)
+    product_image.thumbnail(
+        (690, 500),
+        Image.Resampling.LANCZOS,
+    )
+
     canvas.paste(
         product_image,
-        ((width - product_image.width) // 2, 445),
+        (
+            (width - product_image.width) // 2,
+            445,
+        ),
     )
 
     title = product["title"][:100]
+
     draw.text(
         (540, 1010),
         title,
@@ -722,6 +899,7 @@ def make_media(product, headline):
     )
 
     current_text = format_price(product["current"])
+
     draw.text(
         (540, 1140),
         current_text,
@@ -732,6 +910,7 @@ def make_media(product, headline):
 
     previous_text = format_price(product["previous"])
     previous_font = load_font(36)
+
     draw.text(
         (540, 1210),
         previous_text,
@@ -746,6 +925,7 @@ def make_media(product, headline):
         font=previous_font,
         anchor="mm",
     )
+
     draw.line(
         (old_box[0], 1220, old_box[2], 1220),
         fill=(115, 115, 115),
@@ -753,11 +933,13 @@ def make_media(product, headline):
     )
 
     badge = f"Sayfa fiyatına göre %{product['discount']} indirim"
+
     draw.rounded_rectangle(
         (210, 1260, 870, 1325),
         radius=30,
         fill=(255, 238, 232),
     )
+
     draw.text(
         (540, 1293),
         badge,
@@ -767,11 +949,13 @@ def make_media(product, headline):
     )
 
     cta = "ÜRÜN LİNKİ PROFİLDE"
+
     draw.rounded_rectangle(
         (220, 1440, 860, 1555),
         radius=54,
         fill=(32, 24, 24),
     )
+
     draw.text(
         (540, 1498),
         cta,
@@ -790,11 +974,18 @@ def make_media(product, headline):
 
     story_path = "story.jpg"
     reel_path = "reel.mp4"
-    canvas.save(story_path, "JPEG", quality=94, optimize=True)
+
+    canvas.save(
+        story_path,
+        "JPEG",
+        quality=94,
+        optimize=True,
+    )
 
     import imageio_ffmpeg
 
     ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+
     subprocess.run(
         [
             ffmpeg,
@@ -830,10 +1021,10 @@ def main():
     candidates = find_candidates(history)
 
     if not candidates:
-        print("Uygun ürün adayı bulunmadı; paylaşım yapılmadı.")
+        print("Uygun ürün adayı bulunamadı; paylaşım yapılmadı.")
         return
 
-    # İndirim oranı yüksek ürün seçilir; eşitlikte satış sinyali olan öne geçer.
+    # İndirim oranı yüksek ürün seçilir; eşitlikte çok-satan sinyali öne çıkar.
     candidates.sort(
         key=lambda item: (
             item["discount"],
