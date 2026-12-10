@@ -1,4 +1,4 @@
-import os, re, html, json, time, random, subprocess, requests
+import os, re, gzip, html, json, time, random, subprocess, requests
 from io import BytesIO
 from PIL import Image, ImageDraw, ImageFont
 import imageio_ffmpeg
@@ -6,12 +6,13 @@ from google import genai
 
 HISTORY_FILE = "history.json"
 
-STORE_FEEDS = [
-    {"name": "Trendyol", "url": "https://trendyol.com", "regex": r'https?://(?:www\.)?trendyol\.com/[^"\'\s<>]+-p-\d+'},
-    {"name": "Hepsiburada", "url": "https://hepsiburada.com", "regex": r'https?://(?:www\.)?hepsiburada\.com/[^"\'\s<>]+-pm-[A-Z0-9]+'},
-    {"name": "Amazon TR", "url": "https://amazon.com.tr", "regex": r'https?://(?:www\.)?amazon\.com\.tr/[^"\'\s<>]+/dp/[A-Z0-9]{10}'},
-    {"name": "n11", "url": "https://n11.com", "regex": r'https?://(?:www\.)?n11\.com/urun/[^"\'\s<>]+'},
-    {"name": "Pazarama", "url": "https://pazarama.com", "regex": r'https?://(?:www\.)?pazarama\.com/[^"\'\s<>]+-p-[A-Z0-9]+'}
+# Mağazaların Google botlarına açık tuttuğu resmi XML Site Haritaları (Ücretsiz ve sınırsız)
+SITEMAP_SOURCES = [
+    {"name": "n11", "index": "https://n11.com", "prod_filter": "/urun/"},
+    {"name": "Pazarama", "index": "https://pazarama.com", "prod_filter": "-p-"},
+    {"name": "Hepsiburada", "index": "https://hepsiburada.com", "prod_filter": "-pm-"},
+    {"name": "Trendyol", "index": "https://trendyol.com", "prod_filter": "-p-"},
+    {"name": "Amazon TR", "index": "https://amazon.com.tr", "prod_filter": "/dp/"}
 ]
 
 def load_history():
@@ -20,7 +21,14 @@ def load_history():
 def save_history(h):
     json.dump(h[-500:], open(HISTORY_FILE, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
 
-def fetch_product_details(store_name, product_url):
+def fetch_xml_text(url):
+    headers = {"User-Agent": "Mozilla/5.0 (compatible; Googlebot/2.1; +http://google.com)"}
+    r = requests.get(url, headers=headers, timeout=20)
+    if url.endswith(".gz") or r.content[:2] == b'\x1f\x8b':
+        return gzip.decompress(r.content).decode("utf-8", errors="ignore")
+    return r.text
+
+def parse_single_product(store_name, product_url):
     r_host = "r." + "jina.ai"
     headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
     try:
@@ -34,7 +42,7 @@ def fetch_product_details(store_name, product_url):
             return None
 
         title = re.sub(r'\s*[-|]\s*(Trendyol|Hepsiburada|Amazon\.com\.tr|n11|Pazarama).*$', '', title_m.group(1), flags=re.I).strip()
-        if len(title) < 6:
+        if len(title) < 6 or "bulunamadı" in title.lower():
             return None
 
         price_str = ""
@@ -59,25 +67,33 @@ def fetch_product_details(store_name, product_url):
     except Exception:
         return None
 
-def scrape_5_stores(history):
-    r_host = "r." + "jina.ai"
-    for store in random.sample(STORE_FEEDS, len(STORE_FEEDS)):
-        print(f"5 mağaza taranıyor -> {store['name']}...")
+def scrape_5_stores_via_sitemap(history):
+    for store in random.sample(SITEMAP_SOURCES, len(SITEMAP_SOURCES)):
+        print(f"5 mağaza XML haritası taranıyor -> {store['name']}...")
         try:
-            resp = requests.get(f"https://{r_host}/{store['url']}", headers={"X-Return-Format": "html"}, timeout=25)
-            raw_html = html.unescape(resp.text)
-            links = list(dict.fromkeys(re.findall(store["regex"], raw_html)))
-            random.shuffle(links)
+            root_xml = fetch_xml_text(store["index"])
+            locs = re.findall(r'<loc>(https?://[^<]+)</loc>', root_xml)
 
-            for raw_u in links[:10]:
-                clean_u = raw_u.split("?")[0].split("#")[0]
+            # Eğer alt XML haritaları varsa ürün içeren bir alt haritaya gir
+            sub_sitemaps = [u for u in locs if ".xml" in u and any(k in u.lower() for k in ["prod", "urun", "item", "detail", "p_"])] or [u for u in locs if ".xml" in u]
+            product_urls = [u for u in locs if store["prod_filter"] in u]
+
+            if not product_urls and sub_sitemaps:
+                sub_url = random.choice(sub_sitemaps[:25])
+                sub_xml = fetch_xml_text(sub_url)
+                sub_locs = re.findall(r'<loc>(https?://[^<]+)</loc>', sub_xml)
+                product_urls = [u for u in sub_locs if store["prod_filter"] in u]
+
+            random.shuffle(product_urls)
+            for prod_u in product_urls[:8]:
+                clean_u = prod_u.split("?")[0].strip()
                 if clean_u in history:
                     continue
-                prod = fetch_product_details(store["name"], clean_u)
+                prod = parse_single_product(store["name"], clean_u)
                 if prod:
                     return prod
         except Exception as e:
-            print(f"{store['name']} atlandı:", e)
+            print(f"{store['name']} XML haritası atlandı:", e)
     return None
 def enrich_product_text(product):
     try:
@@ -175,13 +191,13 @@ def upload_assets(s_path, r_path):
 
 def main():
     history = load_history()
-    chosen = scrape_5_stores(history)
+    chosen = scrape_5_stores_via_sitemap(history)
     if not chosen:
-        print("5 mağazadan tekil ürün çekilemedi.")
+        print("5 mağazadan tekil ürün bulunamadı.")
         return
 
     chosen = enrich_product_text(chosen)
-    print("Bulunan tek ürün:", chosen["store"], "-", chosen["title"], "-", chosen["price"], "-", chosen["url"])
+    print("Seçilen tekil ürün:", chosen["store"], "-", chosen["title"], "-", chosen["price"], "-", chosen["url"])
     s_path, r_path = create_media(chosen)
     s_url, r_url = upload_assets(s_path, r_path)
 
@@ -189,7 +205,7 @@ def main():
     fb_host = "graph." + "facebook.com"
     base = f"https://{fb_host}/v21.0/{ig_id}"
 
-    # 1. HİKAYE PAYLAŞIMI (Doğrudan o tek ürünün linki ile)
+    # 1. HİKAYE PAYLAŞIMI (Doğrudan tekil ürün linki ile)
     sid = os.environ.get("IG_SESSIONID", "").strip()
     if sid:
         try:
@@ -198,7 +214,7 @@ def main():
             cl = Client()
             cl.login_by_sessionid(sid)
             cl.photo_upload_to_story(s_path, links=[StoryLink(webUri=chosen["url"], x=0.5, y=0.76, width=0.45, height=0.07)])
-            print("Tek ürün linkli hikaye paylaşıldı:", chosen["url"])
+            print("Tekil ürün linkli hikaye paylaşıldı:", chosen["url"])
         except Exception as e:
             print("SessionID uyarısı:", e)
 
