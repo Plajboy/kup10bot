@@ -1,236 +1,493 @@
-import os, re, gzip, html, json, time, random, subprocess, requests
+import html
+import json
+import os
+import random
+import re
+import subprocess
+import time
 from io import BytesIO
+from pathlib import Path
+from urllib.parse import urljoin, urlsplit
+
+import requests
 from PIL import Image, ImageDraw, ImageFont
-import imageio_ffmpeg
 from google import genai
 
-HISTORY_FILE = "history.json"
+from publisher import publish_instagram_media
 
-# Mağazaların Google botlarına açık tuttuğu resmi XML Site Haritaları (Ücretsiz ve sınırsız)
-SITEMAP_SOURCES = [
-    {"name": "n11", "index": "https://n11.com", "prod_filter": "/urun/"},
-    {"name": "Pazarama", "index": "https://pazarama.com", "prod_filter": "-p-"},
-    {"name": "Hepsiburada", "index": "https://hepsiburada.com", "prod_filter": "-pm-"},
-    {"name": "Trendyol", "index": "https://trendyol.com", "prod_filter": "-p-"},
-    {"name": "Amazon TR", "index": "https://amazon.com.tr", "prod_filter": "/dp/"}
+HISTORY_FILE = Path("history.json")
+PRODUCT_TOPICS = [
+    "kablosuz kulaklık", "robot süpürge", "akıllı saat", "kahve makinesi",
+    "airfryer", "yürüyüş bandı", "spor ayakkabı", "kadın çanta",
+    "erkek mont", "saç kurutma makinesi", "blender seti", "dikey süpürge",
 ]
 
-def load_history():
-    return json.load(open(HISTORY_FILE, "r", encoding="utf-8")) if os.path.exists(HISTORY_FILE) else []
+STORE_DOMAINS = {
+    "Trendyol": ("trendyol.com",),
+    "Hepsiburada": ("hepsiburada.com",),
+    "Amazon TR": ("amazon.com.tr",),
+    "n11": ("n11.com",),
+    "Pazarama": ("pazarama.com",),
+}
+IMAGE_DOMAINS = (
+    "trendyol.com", "dsmcdn.com", "hepsiburada.com", "hepsiburada.net",
+    "amazon.com.tr", "media-amazon.com", "ssl-images-amazon.com",
+    "n11.com", "n11scdn.akamaized.net", "pazarama.com",
+)
+USER_AGENT = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+MAX_HTML_BYTES = 3_000_000
+MAX_IMAGE_BYTES = 8_000_000
+MIN_DISCOUNT_PERCENT = 10
 
-def save_history(h):
-    json.dump(h[-500:], open(HISTORY_FILE, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+PRODUCT_URL_RE = re.compile(
+    r"https?://(?:www\.)?(?:"
+    r"trendyol\.com/[^\"'\s<>]+?-p-\d+|"
+    r"hepsiburada\.com/[^\"'\s<>]+?-pm-[A-Z0-9]+|"
+    r"amazon\.com\.tr/[^\"'\s<>]+/dp/[A-Z0-9]{10}|"
+    r"n11\.com/urun/[^\"'\s<>]+|"
+    r"pazarama\.com/[^\"'\s<>]+?-p-[A-Z0-9]+"
+    r")",
+    re.I,
+)
+BESTSELLER_RE = re.compile(r"\b(çok satan|en çok satan|bestseller)\b", re.I)
 
-def fetch_xml_text(url):
-    headers = {"User-Agent": "Mozilla/5.0 (compatible; Googlebot/2.1; +http://google.com)"}
-    r = requests.get(url, headers=headers, timeout=20)
-    if url.endswith(".gz") or r.content[:2] == b'\x1f\x8b':
-        return gzip.decompress(r.content).decode("utf-8", errors="ignore")
-    return r.text
 
-def parse_single_product(store_name, product_url):
-    r_host = "r." + "jina.ai"
-    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+def domain_allowed(url, domains):
     try:
-        res = requests.get(f"https://{r_host}/{product_url}", headers={"X-Return-Format": "html"}, timeout=25)
-        raw = html.unescape(res.text)
+        host = (urlsplit(url).hostname or "").lower().rstrip(".")
+        return any(host == d or host.endswith("." + d) for d in domains)
+    except ValueError:
+        return False
 
-        img_m = re.search(r'property=["\']og:image["\'][^>]*content=["\'](https://[^"\']+)["\']', raw) or \
-                re.search(r'content=["\'](https://[^"\']+)["\'][^>]*property=["\']og:image["\']', raw)
-        title_m = re.search(r'property=["\']og:title["\'][^>]*content=["\']([^"\']+)["\']', raw)
-        if not (img_m and title_m):
+
+def safe_get(url, allowed_domains, max_bytes, timeout=20):
+    """İzinli alan adları dışına yönlendirme yapmadan sınırlı boyutta içerik indirir."""
+    current = url
+    headers = {"User-Agent": USER_AGENT}
+    for _ in range(5):
+        if urlsplit(current).scheme != "https" or not domain_allowed(current, allowed_domains):
+            raise ValueError("URL HTTPS değil veya izinli alan adına ait değil")
+
+        response = requests.get(
+            current, headers=headers, timeout=timeout, stream=True,
+            allow_redirects=False,
+        )
+        if response.is_redirect or response.is_permanent_redirect:
+            location = response.headers.get("Location")
+            response.close()
+            if not location:
+                raise ValueError("Yönlendirme adresi eksik")
+            current = urljoin(current, location)
+            continue
+
+        response.raise_for_status()
+        data = bytearray()
+        for chunk in response.iter_content(64 * 1024):
+            if not chunk:
+                continue
+            data.extend(chunk)
+            if len(data) > max_bytes:
+                response.close()
+                raise ValueError("İndirilen dosya izin verilen boyutu aşıyor")
+        final_url = response.url
+        content_type = response.headers.get("Content-Type", "")
+        response.close()
+        if not domain_allowed(final_url, allowed_domains):
+            raise ValueError("Son URL izinli alan adı dışında")
+        return bytes(data), content_type, final_url
+
+    raise ValueError("Çok fazla yönlendirme")
+
+
+def load_history():
+    if not HISTORY_FILE.exists():
+        return []
+    try:
+        data = json.loads(HISTORY_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, list) else []
+    except (OSError, json.JSONDecodeError):
+        print("history.json okunamadı; güvenli biçimde boş geçmiş kullanılıyor.")
+        return []
+
+
+def save_history(history):
+    HISTORY_FILE.write_text(
+        json.dumps(history[-500:], ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+
+def clean_text(value):
+    value = html.unescape(re.sub(r"<[^>]+>", " ", value or ""))
+    return re.sub(r"\s+", " ", value).strip()
+
+
+def parse_turkish_money(value):
+    """6.499,90 TL, 6499,90 TL veya 6499 TL biçimlerini sayıya çevirir."""
+    if isinstance(value, (int, float)):
+        return float(value)
+    text = re.sub(r"[^\d,\.]", "", str(value or ""))
+    if not text:
+        return None
+    if "," in text:
+        text = text.replace(".", "").replace(",", ".")
+    elif text.count(".") == 1:
+        left, right = text.split(".")
+        text = left + right if len(right) == 3 else text
+    else:
+        text = text.replace(".", "")
+    try:
+        return float(text)
+    except ValueError:
+        return None
+
+
+def format_price(value):
+    whole = int(value)
+    cents = int(round((value - whole) * 100))
+    return f"{whole:,}".replace(",", ".") + f",{cents:02d} TL"
+
+
+def parse_jsonld_prices(raw):
+    found = []
+
+    def walk(obj):
+        if isinstance(obj, dict):
+            typ = obj.get("@type", "")
+            types = typ if isinstance(typ, list) else [typ]
+            if any(str(t).lower() == "offer" for t in types) or "price" in obj:
+                price = parse_turkish_money(obj.get("price"))
+                if price and price > 0:
+                    found.append(price)
+            for value in obj.values():
+                walk(value)
+        elif isinstance(obj, list):
+            for value in obj:
+                walk(value)
+
+    for block in re.findall(
+        r"<script[^>]+type=[\"']application/ld\+json[\"'][^>]*>(.*?)</script>",
+        raw, re.I | re.S,
+    ):
+        try:
+            walk(json.loads(html.unescape(block)))
+        except (json.JSONDecodeError, TypeError):
+            continue
+    return found
+
+
+def extract_meta(raw, names):
+    for tag in re.findall(r"<meta\b[^>]*>", raw, re.I):
+        attrs = {
+            k.lower(): html.unescape(v)
+            for k, _, v in re.findall(
+                r"""([a-zA-Z_:.-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""",
+                tag,
+            )
+            for v in [next((x for x in (v,)), "")]
+        }
+        # HTML attribute parsing without assumptions about attribute order.
+        attrs = {}
+        for match in re.finditer(
+            r"""([a-zA-Z_:.-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""", tag
+        ):
+            attrs[match.group(1).lower()] = html.unescape(
+                next(x for x in match.groups()[1:] if x is not None)
+            )
+        key = (attrs.get("property") or attrs.get("name") or attrs.get("itemprop") or "").lower()
+        if key in names and attrs.get("content"):
+            return attrs["content"]
+    return None
+
+
+def extract_product(url, store):
+    allowed = STORE_DOMAINS[store]
+    raw_bytes, _, _ = safe_get(url, allowed, MAX_HTML_BYTES)
+    raw = raw_bytes.decode("utf-8", errors="replace")
+
+    title = extract_meta(raw, {"og:title", "twitter:title"})
+    image_url = extract_meta(raw, {"og:image", "twitter:image"})
+    if not title or not image_url:
+        return None
+
+    title = clean_text(title)
+    title = re.sub(
+        r"\s*[-|]\s*(Trendyol|Hepsiburada|Amazon\.com\.tr|n11|Pazarama).*$",
+        "", title, flags=re.I,
+    ).strip()
+    if len(title) < 6:
+        return None
+
+    # Güncel fiyat: ürün sayfasının JSON-LD Offer/price alanlarından alınır.
+    prices = parse_jsonld_prices(raw)
+    current = min(prices) if prices else None
+    if current is None:
+        raw_price = extract_meta(
+            raw, {"product:price:amount", "og:price:amount", "price", "itemprop:price"}
+        )
+        current = parse_turkish_money(raw_price)
+    if not current or current <= 0:
+        return None
+
+    # Önceki fiyat yalnızca üstü çizili <del>/<s> etiketlerinden kabul edilir.
+    old_values = []
+    for struck in re.findall(r"<(?:del|s)\b[^>]*>(.*?)</(?:del|s)>", raw, re.I | re.S):
+        value = parse_turkish_money(clean_text(struck))
+        if value and value > current:
+            old_values.append(value)
+    if not old_values:
+        return None
+    previous = min(old_values)
+
+    discount = (previous - current) / previous * 100
+    if discount < MIN_DISCOUNT_PERCENT:
+        return None
+
+    # Satış/popülerlik iddiası yalnızca ürün sayfasında açık sinyal varsa kullanılır.
+    page_text = clean_text(raw)
+    best_match = BESTSELLER_RE.search(page_text)
+    if not best_match:
+        return None
+
+    if not image_url.startswith("https://") or not domain_allowed(image_url, IMAGE_DOMAINS):
+        return None
+    img_bytes, content_type, _ = safe_get(image_url, IMAGE_DOMAINS, MAX_IMAGE_BYTES, timeout=20)
+    if not content_type.lower().startswith("image/"):
+        return None
+    try:
+        image = Image.open(BytesIO(img_bytes))
+        image.verify()
+        image = Image.open(BytesIO(img_bytes)).convert("RGB")
+        if image.width < 150 or image.height < 150 or image.width * image.height > 25_000_000:
             return None
-
-        title = re.sub(r'\s*[-|]\s*(Trendyol|Hepsiburada|Amazon\.com\.tr|n11|Pazarama).*$', '', title_m.group(1), flags=re.I).strip()
-        if len(title) < 6 or "bulunamadı" in title.lower():
-            return None
-
-        price_str = ""
-        jp = re.search(r'"price"\s*:\s*"?(\d+(?:[\.,]\d+)?)"?', raw)
-        if jp:
-            val = float(jp.group(1).replace(",", "."))
-            if val > 10:
-                price_str = f"{val:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".").replace(",00", "") + " TL"
-        if not price_str:
-            tls = re.findall(r'(\d{1,3}(?:\.\d{3})*(?:,\d{2})?\s*TL)', re.sub(r'<[^>]+>', ' ', raw))
-            if tls:
-                price_str = tls[0].strip()
-        if not price_str:
-            return None
-
-        ir = requests.get(img_m.group(1), headers=headers, timeout=15)
-        pil_img = Image.open(BytesIO(ir.content)).convert("RGB")
-        if pil_img.width < 150 or pil_img.height < 150:
-            return None
-
-        return {"store": store_name, "title": title, "price": price_str, "url": product_url, "pil_img": pil_img}
     except Exception:
         return None
 
-def scrape_5_stores_via_sitemap(history):
-    for store in random.sample(SITEMAP_SOURCES, len(SITEMAP_SOURCES)):
-        print(f"5 mağaza XML haritası taranıyor -> {store['name']}...")
-        try:
-            root_xml = fetch_xml_text(store["index"])
-            locs = re.findall(r'<loc>(https?://[^<]+)</loc>', root_xml)
+    return {
+        "store": store,
+        "title": title,
+        "url": url,
+        "image": image,
+        "current": current,
+        "previous": previous,
+        "discount": round(discount),
+        "sales_signal": best_match.group(0),
+    }
 
-            # Eğer alt XML haritaları varsa ürün içeren bir alt haritaya gir
-            sub_sitemaps = [u for u in locs if ".xml" in u and any(k in u.lower() for k in ["prod", "urun", "item", "detail", "p_"])] or [u for u in locs if ".xml" in u]
-            product_urls = [u for u in locs if store["prod_filter"] in u]
 
-            if not product_urls and sub_sitemaps:
-                sub_url = random.choice(sub_sitemaps[:25])
-                sub_xml = fetch_xml_text(sub_url)
-                sub_locs = re.findall(r'<loc>(https?://[^<]+)</loc>', sub_xml)
-                product_urls = [u for u in sub_locs if store["prod_filter"] in u]
+def find_candidates(history):
+    candidates = []
+    domains = list(STORE_DOMAINS.items())
+    topics = random.sample(PRODUCT_TOPICS, min(3, len(PRODUCT_TOPICS)))
 
-            random.shuffle(product_urls)
-            for prod_u in product_urls[:8]:
-                clean_u = prod_u.split("?")[0].strip()
-                if clean_u in history:
+    for topic in topics:
+        for store, store_domains in domains:
+            domain = store_domains[0]
+            try:
+                response = requests.get(
+                    "https://www.bing.com/search",
+                    params={"q": f"site:{domain} {topic}"},
+                    headers={"User-Agent": USER_AGENT},
+                    timeout=15,
+                )
+                response.raise_for_status()
+                found = list(dict.fromkeys(PRODUCT_URL_RE.findall(html.unescape(response.text))))
+            except requests.RequestException as exc:
+                print("Arama başarısız:", store, exc)
+                continue
+
+            for url in found[:3]:
+                url = url.rstrip(".,);]")
+                if url in history or not domain_allowed(url, store_domains):
                     continue
-                prod = parse_single_product(store["name"], clean_u)
-                if prod:
-                    return prod
-        except Exception as e:
-            print(f"{store['name']} XML haritası atlandı:", e)
-    return None
-def enrich_product_text(product):
+                try:
+                    product = extract_product(url, store)
+                    if product:
+                        candidates.append(product)
+                except Exception as exc:
+                    print("Ürün doğrulanamadı:", store, type(exc).__name__)
+                time.sleep(1)
+
+    return candidates
+
+
+def make_copy(product):
+    fallback = {
+        "headline": "GERÇEK FİYAT FIRSATI",
+        "caption": (
+            f"{product['title']} için sayfada %{product['discount']} fiyat farkı görünüyor. "
+            f"Ürünü ve güncel koşulları mağaza sayfasından inceleyebilirsin."
+        ),
+        "hashtags": "#indirim #fırsat #alışveriş #ürünönerisi #tanıtım",
+    }
     try:
         client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
         prompt = f"""
-        Tekil Ürün: {product['title']} | Mağaza: {product['store']} | Fiyat: {product['price']}
-        SADECE JSON dön:
-        {{
-          "headline": "Ürünü anlatan 2 veya 3 kelimelik vurucu Türkçe başlık (Ör: EVDE YÜRÜYÜŞ FIRSATI)",
-          "badge": "sepette ekstra indirim",
-          "caption": "Bu tekil ürünü tanıtan akıcı, ilgi çekici 2 Türkçe cümle (link yazma)",
-          "hashtags": "#indirim #fırsat #kampanya #keşfet #alisveris + ürüne özel 8 yüksek erişimli Türkçe hashtag"
-        }}
-        """
-        res = client.models.generate_content(model="gemini-2.5-flash", contents=prompt)
-        data = json.loads(res.text.strip().replace("```json", "").replace("```", "").strip())
-        product["headline"] = data.get("headline", "GÜNÜN FIRSAT ÜRÜNÜ")
-        product["badge"] = data.get("badge", "günün fırsatı")
-        cap = data.get("caption", f"🔥 {product['title']} şimdi {product['store']} mağazasında {product['price']} fiyatıyla!")
-        tags = data.get("hashtags", "#indirim #fırsat #kampanya #keşfet #alisveris #ürünönerisi")
-        product["full_caption"] = f"{cap}\n\n🔗 Ürün linki hikayede!\n\n{tags} #tanıtım"
-    except Exception:
-        product["headline"] = "GÜNÜN FIRSAT ÜRÜNÜ"
-        product["badge"] = "günün fırsatı"
-        product["full_caption"] = f"🔥 {product['title']} şimdi {product['store']} mağazasında {product['price']} fiyatıyla!\n\n🔗 Ürün linki hikayede!\n\n#indirim #fırsat #kampanya #keşfet #tanıtım"
-    return product
+Sadece JSON ver. Türkçe yaz.
+Ürün: {product['title']}
+Mağaza: {product['store']}
+Güncel fiyat: {format_price(product['current'])}
+Önceki fiyat: {format_price(product['previous'])}
+Doğrulanmış indirim: %{product['discount']}
+Doğrulanmış ürün sayfası sinyali: {product['sales_signal']}
 
-def create_media(product):
-    W, H = 1080, 1920
-    bg = Image.new("RGB", (W, H), (255, 138, 30))
-    draw = ImageDraw.Draw(bg)
-    top_c, mid_c, bot_c = (255, 148, 26), (252, 82, 48), (229, 36, 53)
-    for y in range(H):
-        ratio = (y / (H / 2)) if y < H // 2 else ((y - H / 2) / (H / 2))
-        c1, c2 = (top_c, mid_c) if y < H // 2 else (mid_c, bot_c)
-        draw.line([(0, y), (W, y)], fill=tuple(int(c1[i] + (c2[i] - c1[i]) * ratio) for i in range(3)))
+JSON alanları:
+headline: 2-3 kelime, ürünü anlatan kısa başlık. İndirim/satış iddiası ekleme.
+caption: ürünü tanıtan 2 cümle. Fiyat ve link uydurma.
+hashtags: en fazla 8 Türkçe hashtag. #tanıtım dahil.
+"""
+        result = client.models.generate_content(
+            model="gemini-2.5-flash", contents=prompt
+        )
+        data = json.loads(
+            result.text.strip().replace("```json", "").replace("```", "").strip()
+        )
+        headline = clean_text(data.get("headline", ""))[:60] or fallback["headline"]
+        caption = clean_text(data.get("caption", ""))[:500] or fallback["caption"]
+        tags = data.get("hashtags", fallback["hashtags"])
+        tags = " ".join(re.findall(r"#[\wçğıöşüÇĞİÖŞÜ]+", str(tags)))[:300]
+        if "#tanıtım" not in tags.lower():
+            tags += " #tanıtım"
+        return headline, caption, tags
+    except Exception as exc:
+        print("Gemini metin üretimi kullanılamadı; sabit metin kullanılacak:", type(exc).__name__)
+        return fallback["headline"], fallback["caption"], fallback["hashtags"]
 
-    fpill = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 34)
-    fhead = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 58)
-    ftitle = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 38)
-    fprice = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 72)
-    fbtn = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 40)
-    ftag = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 44)
 
-    draw.rounded_rectangle([65, 65, 395, 145], radius=40, fill=(214, 72, 24))
-    draw.text((230, 105), "kup10 indirim", fill=(255, 255, 255), font=fpill, anchor="mm")
-    draw.rounded_rectangle([740, 65, 1015, 145], radius=40, fill=(255, 255, 255))
-    draw.text((877, 105), product["store"], fill=(242, 101, 34), font=fpill, anchor="mm")
+def load_font(size):
+    path = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+    try:
+        return ImageFont.truetype(path, size)
+    except OSError:
+        return ImageFont.load_default()
 
-    h_words = product["headline"].upper().split()
-    if len(h_words) <= 3:
-        draw.text((W // 2, 265), " ".join(h_words), fill=(255, 255, 255), font=fhead, anchor="mm")
-    else:
-        mid = len(h_words) // 2
-        draw.text((W // 2, 230), " ".join(h_words[:mid]), fill=(255, 255, 255), font=fhead, anchor="mm")
-        draw.text((W // 2, 300), " ".join(h_words[mid:]), fill=(255, 255, 255), font=fhead, anchor="mm")
 
-    draw.rounded_rectangle([65, 390, W - 65, 1365], radius=55, fill=(255, 255, 255))
-    draw.rounded_rectangle([180, 435, W - 180, 945], radius=30, fill=(255, 255, 255), outline=(235, 235, 238), width=3)
+def fit_font(draw, text, max_width, size, minimum=24):
+    while size > minimum:
+        font = load_font(size)
+        if draw.textbbox((0, 0), text, font=font)[2] <= max_width:
+            return font
+        size -= 2
+    return load_font(minimum)
 
-    cover = product["pil_img"]
-    cover.thumbnail((680, 480), Image.Resampling.LANCZOS)
-    bg.paste(cover, ((W - cover.width) // 2, 435 + (510 - cover.height) // 2))
 
-    words = product["title"][:68].split()
-    draw.text((W // 2, 1005), " ".join(words[:4]), fill=(30, 30, 35), font=ftitle, anchor="mm")
-    if len(words) > 4:
-        draw.text((W // 2, 1058), " ".join(words[4:9]), fill=(30, 30, 35), font=ftitle, anchor="mm")
+def make_media(product, headline):
+    width, height = 1080, 1920
+    img = Image.new("RGB", (width, height))
+    draw = ImageDraw.Draw(img)
 
-    draw.text((W // 2, 1170), product["price"], fill=(232, 68, 42), font=fprice, anchor="mm")
-    draw.rounded_rectangle([250, 1250, W - 250, 1315], radius=32, fill=(253, 237, 232))
-    draw.text((W // 2, 1282), product["badge"], fill=(216, 67, 21), font=fpill, anchor="mm")
+    top = (255, 148, 26)
+    middle = (252, 82, 48)
+    bottom = (229, 36, 53)
+    for y in range(height):
+        if y < height // 2:
+            ratio, a, b = y / (height // 2), top, middle
+        else:
+            ratio, a, b = (y - height // 2) / (height // 2), middle, bottom
+        color = tuple(int(a[i] + (b[i] - a[i]) * ratio) for i in range(3))
+        draw.line((0, y, width, y), fill=color)
 
-    draw.rounded_rectangle([300, 1425, W - 300, 1530], radius=52, fill=(32, 24, 24))
-    draw.text((W // 2, 1477), "ÜRÜNÜ İNCELE", fill=(255, 255, 255), font=fbtn, anchor="mm")
-    draw.text((W // 2, 1820), "#tanıtım", fill=(255, 255, 255), font=ftag, anchor="mm")
+    draw.rounded_rectangle((55, 65, 420, 150), radius=38, fill=(214, 72, 24))
+    draw.text((237, 108), "kup10 indirim", font=load_font(34), fill="white", anchor="mm")
+    draw.rounded_rectangle((700, 65, 1025, 150), radius=38, fill="white")
+    draw.text(
+        (862, 108), product["store"], font=fit_font(draw, product["store"], 290, 34),
+        fill=(210, 70, 40), anchor="mm",
+    )
 
-    bg.save("story.jpg", quality=95)
-    subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(), "-y", "-loop", "1", "-i", "story.jpg", "-c:v", "libx264", "-t", "7", "-pix_fmt", "yuv420p", "reel.mp4"], check=True)
-    return "story.jpg", "reel.mp4"
+    headline = headline.upper()
+    draw.text(
+        (540, 265), headline, font=fit_font(draw, headline, 950, 58, 36),
+        fill="white", anchor="mm",
+    )
 
-def upload_assets(s_path, r_path):
-    repo, gh_token = os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_TOKEN"]
-    api = "https://api." + "github.com"
-    h = {"Authorization": f"Bearer {gh_token}", "Accept": "application/vnd.github+json"}
-    r_old = requests.get(f"{api}/repos/{repo}/releases/tags/media-host", headers=h, timeout=20)
-    if r_old.status_code == 200:
-        requests.delete(f"{api}/repos/{repo}/releases/{r_old.json()['id']}", headers=h, timeout=20)
-    r_rel = requests.post(f"{api}/repos/{repo}/releases", headers=h, json={"tag_name": "media-host", "name": "Media Host"}, timeout=20).json()
-    up_url = r_rel["upload_url"].split("{")[0]
-    ts = int(time.time())
-    s_up = requests.post(f"{up_url}?name=story_{ts}.jpg", headers={"Authorization": f"Bearer {gh_token}", "Content-Type": "image/jpeg"}, data=open(s_path, "rb").read(), timeout=60).json()
-    r_up = requests.post(f"{up_url}?name=reel_{ts}.mp4", headers={"Authorization": f"Bearer {gh_token}", "Content-Type": "video/mp4"}, data=open(r_path, "rb").read(), timeout=60).json()
-    return s_up["browser_download_url"], r_up["browser_download_url"]
+    draw.rounded_rectangle((60, 390, 1020, 1370), radius=50, fill="white")
+    product_image = product["image"].copy()
+    product_image.thumbnail((690, 500), Image.Resampling.LANCZOS)
+    img.paste(product_image, ((width - product_image.width) // 2, 445))
+
+    title = product["title"][:100]
+    draw.text((540, 1010), title, font=fit_font(draw, title, 850, 42, 28),
+              fill=(28, 28, 32), anchor="mm")
+
+    draw.text((540, 1140), format_price(product["current"]),
+              font=fit_font(draw, format_price(product["current"]), 700, 70, 40),
+              fill=(232, 50, 58), anchor="mm")
+    old_text = format_price(product["previous"])
+    old_font = load_font(36)
+    draw.text((540, 1210), old_text, font=old_font, fill=(115, 115, 115), anchor="mm")
+    old_box = draw.textbbox((540, 1210), old_text, font=old_font, anchor="mm")
+    draw.line((old_box[0], 1220, old_box[2], 1220), fill=(115, 115, 115), width=3)
+
+    badge = f"Sayfa fiyatına göre %{product['discount']} indirim"
+    draw.rounded_rectangle((210, 1260, 870, 1325), radius=30, fill=(255, 238, 232))
+    draw.text((540, 1293), badge, font=fit_font(draw, badge, 600, 31, 22),
+              fill=(195, 55, 35), anchor="mm")
+
+    cta = "ÜRÜN LİNKİ PROFİLDE"
+    draw.rounded_rectangle((220, 1440, 860, 1555), radius=54, fill=(32, 24, 24))
+    draw.text((540, 1498), cta, font=fit_font(draw, cta, 590, 40, 28),
+              fill="white", anchor="mm")
+    draw.text((540, 1820), "#tanıtım", font=load_font(28), fill="white", anchor="mm")
+
+    story_path = "story.jpg"
+    reel_path = "reel.mp4"
+    img.save(story_path, "JPEG", quality=94, optimize=True)
+
+    ffmpeg = __import__("imageio_ffmpeg").get_ffmpeg_exe()
+    subprocess.run(
+        [
+            ffmpeg, "-y", "-loop", "1", "-i", story_path,
+            "-t", "7", "-r", "30", "-vf", "scale=1080:1920,format=yuv420p",
+            "-c:v", "libx264", "-preset", "veryfast", "-movflags", "+faststart",
+            reel_path,
+        ],
+        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    return story_path, reel_path
+
 
 def main():
     history = load_history()
-    chosen = scrape_5_stores_via_sitemap(history)
-    if not chosen:
-        print("5 mağazadan tekil ürün bulunamadı.")
+    candidates = find_candidates(set(history))
+    if not candidates:
+        print("Doğrulanmış indirim ve çok satan sinyali bulunan ürün yok; paylaşım yapılmadı.")
         return
 
-    chosen = enrich_product_text(chosen)
-    print("Seçilen tekil ürün:", chosen["store"], "-", chosen["title"], "-", chosen["price"], "-", chosen["url"])
-    s_path, r_path = create_media(chosen)
-    s_url, r_url = upload_assets(s_path, r_path)
+    # En yüksek doğrulanmış indirimli ürünü seç.
+    candidates.sort(key=lambda p: p["discount"], reverse=True)
+    product = candidates[0]
+    headline, caption, hashtags = make_copy(product)
 
-    ig_id, token = os.environ["IG_USER_ID"].strip(), os.environ["IG_ACCESS_TOKEN"].strip()
-    fb_host = "graph." + "facebook.com"
-    base = f"https://{fb_host}/v21.0/{ig_id}"
+    product["headline"] = headline
+    product["badge"] = f"Sayfa fiyatına göre %{product['discount']} indirim"
+    print(
+        "Seçilen ürün:", product["store"], product["title"],
+        format_price(product["current"]), f"%{product['discount']}",
+    )
 
-    # 1. HİKAYE PAYLAŞIMI (Doğrudan tekil ürün linki ile)
-    sid = os.environ.get("IG_SESSIONID", "").strip()
-    if sid:
-        try:
-            from instagrapi import Client
-            from instagrapi.types import StoryLink
-            cl = Client()
-            cl.login_by_sessionid(sid)
-            cl.photo_upload_to_story(s_path, links=[StoryLink(webUri=chosen["url"], x=0.5, y=0.76, width=0.45, height=0.07)])
-            print("Tekil ürün linkli hikaye paylaşıldı:", chosen["url"])
-        except Exception as e:
-            print("SessionID uyarısı:", e)
+    story_path, reel_path = make_media(product, headline)
+    full_caption = (
+        f"{caption}\n\n🔗 Ürün linki profilde!\n\n{hashtags} #tanıtım"
+    )
 
-    # 2. REELS PAYLAŞIMI (Keşfet hashtag'leriyle)
-    r_reel = requests.post(f"{base}/media", data={"media_type": "REELS", "video_url": r_url, "caption": chosen["full_caption"], "share_to_feed": "true", "access_token": token}, timeout=30).json()
-    if "id" in r_reel:
-        cid = r_reel["id"]
-        for _ in range(18):
-            time.sleep(5)
-            st = requests.get(f"https://{fb_host}/v21.0/{cid}", params={"fields": "status_code", "access_token": token}, timeout=20).json()
-            if st.get("status_code") in ["FINISHED", "ERROR"]: break
-        pub = requests.post(f"{base}/media_publish", data={"creation_id": cid, "access_token": token}, timeout=30).json()
-        if "id" in pub:
-            history.append(chosen["url"])
-            save_history(history)
-            print("Reels başarıyla yayınlandı!")
+    success = publish_instagram_media(
+        story_path=story_path,
+        reel_path=reel_path,
+        product_url=product["url"],
+        caption=full_caption,
+        title=product["title"],
+    )
+    if success:
+        history.append(product["url"])
+        save_history(history)
+        print("Hikâye ve Reels yayınlandı.")
+    else:
+        print("Yayınlama tamamlanmadı; geçmişe eklenmedi.")
+
 
 if __name__ == "__main__":
     main()
