@@ -1,32 +1,63 @@
 name: Kup10 Bot V5
+
 on:
   schedule:
-    - cron: '0 7-21 * * *'
+    # UTC 07:00–20:00 = Türkiye saatiyle 10:00–23:00
+    - cron: "0 7-20 * * *"
   workflow_dispatch:
+
 permissions:
   contents: write
+
+concurrency:
+  group: kup10-publisher
+  cancel-in-progress: false
+
 jobs:
   run-bot:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
+
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - name: Depoyu al
+        uses: actions/checkout@v4
         with:
-          python-version: '3.11'
-      - run: pip install google-genai Pillow requests imageio-ffmpeg instagrapi
-      - env:
+          fetch-depth: 0
+
+      - name: Python kur
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Bağımlılıkları kur
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Botu çalıştır
+        env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}
           IG_USER_ID: ${{ secrets.IG_USER_ID }}
-          IG_SESSIONID: ${{ secrets.IG_SESSIONID }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          KUP10_RAW_CURRENT_URL: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.ref_name }}/current.json
+          IG_GRAPH_API_VERSION: v27.0
         run: python -u bot.py
-      - run: |
+
+      - name: Geçmişi kaydet
+        if: always()
+        run: |
           if [ -f history.json ]; then
-            git config user.name "github-actions"
-            git config user.email "actions@github.com"
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git pull --rebase origin "${GITHUB_REF_NAME}"
             git add history.json
-            git commit -m "update" || exit 0
-            git push
+            if ! git diff --cached --quiet; then
+              git commit -m "Update Kup10 publication history"
+              git push origin "${GITHUB_REF_NAME}"
+            fi
           fi
