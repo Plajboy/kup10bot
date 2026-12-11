@@ -20,11 +20,13 @@ from PIL import Image, ImageDraw, ImageFont
 import publisher
 
 # ==============================================================================
-# TEST MODU:
-# False -> Canlı yayın yapar (Tıklanabilir linkli Hikaye + Reels).
-# True  -> Paylaşım yapmaz, sadece konsolda test çıktısı gösterir.
+# AYARLAR:
+# TEST_MODE = False       -> Canlı yayın yapar (Tıklanabilir Hikaye + Reels).
+# USE_META_API_REELS      -> Meta uygulaması engelli olduğu için False;
+#                            Reels doğrudan çalışan oturumla hızlı yüklenir.
 # ==============================================================================
 TEST_MODE = False
+USE_META_API_REELS = False
 
 HISTORY_FILE = "history.json"
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
@@ -39,7 +41,22 @@ USER_AGENT = (
 PRODUCT_URL_RE = re.compile(r"^https://www\.hepsiburada\.com/[^?#]+-(?:p|pm)-[a-z0-9]+$", re.I)
 TL_PRICE_RE = re.compile(r"(\d{1,3}(?:\.\d{3})*(?:,\d{1,2})?|\d+(?:,\d{1,2})?)\s*(?:TL|₺)", re.I)
 PLAIN_PRICE_RE = re.compile(r"^\s*(\d{1,3}(?:\.\d{3})*(?:,\d{1,2})?|\d+(?:,\d{1,2})?)\s*(?:TL|₺)?\s*$", re.I)
-VOID_TAGS = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
+VOID_TAGS = {
+    "area",
+    "base",
+    "br",
+    "col",
+    "embed",
+    "hr",
+    "img",
+    "input",
+    "link",
+    "meta",
+    "param",
+    "source",
+    "track",
+    "wbr",
+}
 
 NOISE_PRICE_PATTERNS = [
     re.compile(r"\d+\s*[x×]\s*\d[\d.,]*\s*(?:TL|₺)?", re.I),
@@ -93,10 +110,9 @@ def log_system_ready():
         ig_ver = "YÜKLÜ DEĞİL!"
     print(f"[SİSTEM] TEST_MODE      : {TEST_MODE}")
     print(f"[SİSTEM] instagrapi     : {ig_ver}")
+    print(f"[SİSTEM] Filigran       : Dahili yuvarlaksız köşe filigranı")
     print(f"[SİSTEM] GEMINI_API_KEY : {'TANIMLI' if os.getenv('GEMINI_API_KEY') else 'EKSİK'}")
     print(f"[SİSTEM] IG_SESSIONID   : {'TANIMLI' if os.getenv('IG_SESSIONID') else 'EKSİK'}")
-    print(f"[SİSTEM] IG_ACCESS_TOKEN: {'TANIMLI' if os.getenv('IG_ACCESS_TOKEN') else 'EKSİK'}")
-    print(f"[SİSTEM] IG_USER_ID     : {'TANIMLI' if os.getenv('IG_USER_ID') else 'EKSİK'}")
 
 
 def load_history():
@@ -348,8 +364,6 @@ def extract_hepsiburada_discounted_urls(listing_dom: str, history_set: set[str])
 
 
 class ProductPriceParser(HTMLParser):
-    """Ürün sayfasındaki gerçek fiyat etiketlerini okur; buton içindeki 'Kazancımı gör' metinlerini atlar."""
-
     TARGET_TIDS = {
         "checkout-price",
         "price-current-price",
@@ -815,52 +829,50 @@ def build_gradient_bg(W: int, H: int) -> Image.Image:
 
 
 def apply_watermark(bg: Image.Image, box: tuple[int, int, int, int], font_path: str) -> Image.Image:
-    """Ürün fotoğrafı kutusunun ortasına çapraz ve yarı saydam filigran ekler.
-    Depoda 'logo.png' dosyası varsa onu, yoksa 'kup10 indirim' yazısını kullanır."""
+    """Ürün kutusunun sağ alt köşesine yuvarlaksız, küçük ve silik 'kup10 indirim' filigranı basar."""
     x1, y1, x2, y2 = box
     bw, bh = x2 - x1, y2 - y1
     box_layer = Image.new("RGBA", (bw, bh), (0, 0, 0, 0))
+    tdraw = ImageDraw.Draw(box_layer)
 
-    logo_file = Path("logo.png")
-    if logo_file.exists():
-        try:
-            logo = Image.open(logo_file).convert("RGBA")
-            logo.thumbnail((int(bw * 0.72), int(bh * 0.45)), Image.Resampling.LANCZOS)
-            r, g, b, a = logo.split()
-            a = a.point(lambda v: int(v * 0.30))
-            logo = Image.merge("RGBA", (r, g, b, a))
-            rotated = logo.rotate(28, expand=True, resample=Image.Resampling.BICUBIC)
-            temp = Image.new("RGBA", (bw * 2, bh * 2), (0, 0, 0, 0))
-            temp.alpha_composite(
-                rotated,
-                ((temp.width - rotated.width) // 2, (temp.height - rotated.height) // 2),
-            )
-            cx, cy = temp.width // 2, temp.height // 2
-            cropped = temp.crop((cx - bw // 2, cy - bh // 2, cx - bw // 2 + bw, cy - bh // 2 + bh))
-            box_layer.alpha_composite(cropped, (0, 0))
-            out = bg.convert("RGBA")
-            out.alpha_composite(box_layer, (x1, y1))
-            return out.convert("RGB")
-        except Exception as exc:
-            print(f"[UYARI] logo.png okunamadı, metin filigrana geçiliyor: {type(exc).__name__}")
+    margin_x, margin_y = 18, 14
+    f_top = load_font(font_path, 24)
+    f_bot = load_font(font_path, 19)
 
-    txt_canvas = Image.new("RGBA", (bw * 2, bh * 2), (0, 0, 0, 0))
-    tdraw = ImageDraw.Draw(txt_canvas)
-    wm_font = load_font(font_path, 66)
-    tdraw.text(
-        (bw, bh),
-        "kup10 indirim",
-        fill=(140, 140, 145, 92),
-        font=wm_font,
-        anchor="mm",
-    )
-    rotated = txt_canvas.rotate(28, resample=Image.Resampling.BICUBIC)
-    cx, cy = rotated.width // 2, rotated.height // 2
-    cropped = rotated.crop((cx - bw // 2, cy - bh // 2, cx - bw // 2 + bw, cy - bh // 2 + bh))
-    box_layer.alpha_composite(cropped, (0, 0))
+    top_txt = "kup10"
+    bot_txt = "indirim"
+
+    b_top = tdraw.textbbox((0, 0), top_txt, font=f_top)
+    b_bot = tdraw.textbbox((0, 0), bot_txt, font=f_bot)
+    w_top = b_top[2] - b_top[0]
+    h_top = b_top[3] - b_top[1]
+    w_bot = b_bot[2] - b_bot[0]
+    h_bot = b_bot[3] - b_bot[1]
+
+    tag_w = 18
+    gap = 5
+    row_w = tag_w + gap + w_bot
+    total_w = max(w_top, row_w)
+    total_h = h_top + 4 + max(h_top, h_bot)
+
+    right_x = bw - margin_x
+    top_y = bh - margin_y - total_h
+
+    # Üst satır: kup10 (sağa hizalı, silik)
+    tdraw.text((right_x, top_y), top_txt, fill=(135, 135, 142, 105), font=f_top, anchor="rt")
+
+    # Alt satır: minik etiket ikonu + indirim (yuvarlak/arka plan yok)
+    bot_y = top_y + h_top + 5
+    row_left = right_x - row_w
+    tag_top = bot_y + 2
+    tag_bot = tag_top + 14
+    tdraw.rounded_rectangle([row_left, tag_top, row_left + tag_w, tag_bot], radius=3, fill=(135, 135, 142, 105))
+    tdraw.ellipse([row_left + 12, tag_top + 5, row_left + 15, tag_top + 8], fill=(246, 246, 248, 160))
+    tdraw.text((row_left + tag_w + gap, bot_y), bot_txt, fill=(135, 135, 142, 105), font=f_bot, anchor="lt")
 
     out = bg.convert("RGBA")
     out.alpha_composite(box_layer, (x1, y1))
+    print("[FİLİGRAN OK] Sağ alt köşeye küçük, yuvarlaksız filigran uygulandı.")
     return out.convert("RGB")
 
 
@@ -907,7 +919,7 @@ def create_media(product: dict):
     py_img = box_y1 + ((box_y2 - box_y1) - cover.height) // 2
     bg.paste(cover, (px_img, py_img))
 
-    # Ürün fotoğrafının üzerine çapraz yarı saydam filigran bas
+    # Ürün fotoğrafı kutusunun sağ alt köşesine küçük, yuvarlaksız filigran bas
     bg = apply_watermark(bg, (box_x1, box_y1, box_x2, box_y2), bold_path)
     draw = ImageDraw.Draw(bg)
 
@@ -966,15 +978,24 @@ def create_media(product: dict):
             [
                 ffmpeg,
                 "-y",
-                "-loop", "1",
-                "-i", story_path,
-                "-f", "lavfi",
-                "-i", "anullsrc=channel_layout=stereo:sample_rate=44100",
-                "-c:v", "libx264",
-                "-c:a", "aac",
-                "-b:a", "128k",
-                "-t", "7",
-                "-pix_fmt", "yuv420p",
+                "-loop",
+                "1",
+                "-i",
+                story_path,
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc=channel_layout=stereo:sample_rate=44100",
+                "-c:v",
+                "libx264",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "128k",
+                "-t",
+                "7",
+                "-pix_fmt",
+                "yuv420p",
                 "-shortest",
                 reel_path,
             ],
@@ -987,11 +1008,16 @@ def create_media(product: dict):
             [
                 ffmpeg,
                 "-y",
-                "-loop", "1",
-                "-i", story_path,
-                "-c:v", "libx264",
-                "-t", "7",
-                "-pix_fmt", "yuv420p",
+                "-loop",
+                "1",
+                "-i",
+                story_path,
+                "-c:v",
+                "libx264",
+                "-t",
+                "7",
+                "-pix_fmt",
+                "yuv420p",
                 reel_path,
             ],
             check=True,
@@ -1027,34 +1053,36 @@ def publish_story_and_reel(story_path: str, reel_path: str, chosen: dict) -> tup
         print("[BİLGİ] IG_SESSIONID süresi dolmuş veya Instagram doğrulama istemiş olabilir. Reels atlandı.")
         return False, False
 
-    print("[YAYIN] 2/2 Reels yükleniyor (Resmî Meta API deneniyor)...")
-    try:
-        _, reel_url = publisher.upload_assets(story_path, reel_path)
-        token = os.environ["IG_ACCESS_TOKEN"].strip()
-        ig_id = os.environ["IG_USER_ID"].strip()
+    if USE_META_API_REELS:
+        print("[YAYIN] 2/2 Reels yükleniyor (Resmî Meta API)...")
+        try:
+            _, reel_url = publisher.upload_assets(story_path, reel_path)
+            token = os.environ["IG_ACCESS_TOKEN"].strip()
+            ig_id = os.environ["IG_USER_ID"].strip()
+            reel = publisher.checked_json(
+                requests.post(
+                    f"{publisher.GRAPH}/{ig_id}/media",
+                    data={
+                        "media_type": "REELS",
+                        "video_url": reel_url,
+                        "caption": chosen["full_caption"],
+                        "share_to_feed": "true",
+                        "access_token": token,
+                    },
+                    timeout=40,
+                ),
+                "Reels konteyneri oluşturulamadı",
+            )
+            publisher.poll_container(reel["id"], token)
+            reel_result = publisher.publish_container(reel["id"], ig_id, token)
+            reel_ok = bool(reel_result.get("id"))
+            if reel_ok:
+                print("[YAYIN OK] Reels (Resmî Meta API ile) yayınlandı!")
+        except Exception as exc:
+            print(f"[UYARI] Resmî Meta API Reels hatası: {exc}")
 
-        reel = publisher.checked_json(
-            requests.post(
-                f"{publisher.GRAPH}/{ig_id}/media",
-                data={
-                    "media_type": "REELS",
-                    "video_url": reel_url,
-                    "caption": chosen["full_caption"],
-                    "share_to_feed": "true",
-                    "access_token": token,
-                },
-                timeout=40,
-            ),
-            "Reels konteyneri oluşturulamadı",
-        )
-        publisher.poll_container(reel["id"], token)
-        reel_result = publisher.publish_container(reel["id"], ig_id, token)
-        reel_ok = bool(reel_result.get("id"))
-        if reel_ok:
-            print("[YAYIN OK] Reels (Resmî Meta API ile) yayınlandı!")
-    except Exception as exc:
-        print(f"[UYARI] Resmî Meta API Reels hatası: {exc}")
-        print("[YAYIN] Yedek yol deneniyor: Reels doğrudan oturum (instagrapi) ile yükleniyor...")
+    if not reel_ok:
+        print("[YAYIN] 2/2 Reels yükleniyor...")
         try:
             cl.clip_upload(
                 Path(reel_path),
@@ -1062,46 +1090,37 @@ def publish_story_and_reel(story_path: str, reel_path: str, chosen: dict) -> tup
                 thumbnail=Path(story_path),
             )
             reel_ok = True
-            print("[YAYIN OK] Reels (oturum/instagrapi yedek yoluyla) yayınlandı!")
+            print("[YAYIN OK] Reels yayınlandı!")
         except Exception as exc2:
-            print(f"[HATA] Yedek Reels yükleme de başarısız ({type(exc2).__name__}: {exc2})")
+            print(f"[HATA] Reels yükleme başarısız ({type(exc2).__name__}: {exc2})")
 
     return story_ok, reel_ok
 
 
-def probe_akakce_seller_mechanism():
-    """Diğer 4 mağazayı (Trendyol, Amazon TR, n11, Pazarama) eklemek için Akakçe buton yapısını inceler."""
-    print("\n--- DİĞER MAĞAZALAR İÇİN AKAKÇE LİNK İNCELEMESİ ---")
+def probe_other_stores():
+    """Diğer 4 mağaza (Trendyol, Amazon TR, n11, Pazarama) için ücretsiz açık kaynak araştırması."""
+    print("\n--- DİĞER 4 MAĞAZA ARAŞTIRMASI (DONANIMHABER SICAK FIRSATLAR) ---")
+    headers = {"User-Agent": USER_AGENT, "Accept-Language": "tr-TR,tr;q=0.9"}
     try:
-        r = requests.get(
-            "https://www.akakce.com/fiyati-dusen-urunler/",
-            headers={"User-Agent": USER_AGENT, "Accept-Language": "tr-TR,tr;q=0.9"},
-            timeout=15,
+        r = requests.get("https://forum.donanimhaber.com/sicak-firsatlar--f193", headers=headers, timeout=12)
+        print(f"  DH Liste HTTP {r.status_code} | boyut={len(r.content)}")
+        topics = re.findall(r'href=["\'](/[^"\']+--\d{8,10})["\']', r.text)
+        unique_topics = list(dict.fromkeys(topics))[:5]
+        print(f"  İncelenen güncel fırsat konusu: {len(unique_topics)}")
+        store_pat = re.compile(
+            r"https?://(?:www\.|ty\.|amzn\.|m\.)?(?:trendyol\.com|ty\.gl|amazon\.com\.tr|amzn\.to|n11\.com|pazarama\.com)[^\s\"'<>]+",
+            re.I,
         )
-        m = re.search(r'href=["\']([^"\']+fiyati,\d+\.html)["\']', r.text, flags=re.I)
-        if not m:
-            print("  Ürün bulunamadı.")
-            return
-        prod_url = urljoin("https://www.akakce.com", m.group(1))
-        pr = requests.get(prod_url, headers={"User-Agent": USER_AGENT, "Accept-Language": "tr-TR,tr;q=0.9"}, timeout=15)
-        pr.encoding = "utf-8"
-        text = pr.text
-
-        m_pl = re.search(r'<ul[^>]+id=["\']PL["\'][^>]*>(.*?)</ul>', text, flags=re.I | re.S)
-        if m_pl:
-            items = re.findall(r"<li[^>]*>.*?</li>", m_pl.group(1), flags=re.I | re.S)
-            if items:
-                full_li = re.sub(r"\s+", " ", items[0]).strip()
-                print(f"  İlk #PL satırı boyutu: {len(full_li)}")
-                print(f"  İlk #PL satırı tamamı: {full_li[:1400]}")
-
-        hints = re.findall(r"[^\n]{0,60}(?:/c/\?|/r/\?|data-c|data-u|bt_v8|goToSeller)[^\n]{0,80}", text, flags=re.I)
-        print(f"  Script/HTML ipucu sayısı: {len(hints)}")
-        for h in hints[:5]:
-            clean_h = re.sub(r"\s+", " ", h).strip()
-            print(f"    İpucu: {clean_h[:160]}")
+        for t in unique_topics:
+            t_url = urljoin("https://forum.donanimhaber.com", t)
+            tr = requests.get(t_url, headers=headers, timeout=10)
+            m_h1 = re.search(r"<h1[^>]*>(.*?)</h1>", tr.text, flags=re.I | re.S)
+            title = strip_tags(m_h1.group(1))[:70] if m_h1 else "(başlık yok)"
+            links = list(dict.fromkeys(store_pat.findall(tr.text)))[:2]
+            print(f"    Konu: {title}")
+            print(f"    Mağaza linkleri: {links}")
     except Exception as exc:
-        print(f"  İnceleme hatası: {type(exc).__name__}")
+        print(f"  DH araştırma hatası: {type(exc).__name__}")
 
 
 def main():
@@ -1129,7 +1148,7 @@ def main():
                     f"Reels={'OK' if reel_ok else 'HATA'} | history.json güncellendi."
                 )
 
-    probe_akakce_seller_mechanism()
+    probe_other_stores()
 
 
 if __name__ == "__main__":
