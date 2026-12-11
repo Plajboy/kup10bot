@@ -2,8 +2,8 @@ name: Kup10 Bot V5
 
 on:
   schedule:
-    # UTC 07:00–20:00 = Türkiye saatiyle 10:00–23:00
-    - cron: "0 7-20 * * *"
+    # UTC 07:00, 10:00, 13:00, 16:00, 19:00 = Türkiye saatiyle 10:00, 13:00, 16:00, 19:00, 22:00
+    - cron: "0 7,10,13,16,19 * * *"
   workflow_dispatch:
 
 permissions:
