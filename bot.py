@@ -41,6 +41,14 @@ TL_PRICE_RE = re.compile(r"(\d{1,3}(?:\.\d{3})*(?:,\d{1,2})?|\d+(?:,\d{1,2})?)\s
 PLAIN_PRICE_RE = re.compile(r"^\s*(\d{1,3}(?:\.\d{3})*(?:,\d{1,2})?|\d+(?:,\d{1,2})?)\s*(?:TL|₺)?\s*$", re.I)
 VOID_TAGS = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
 
+STORE_HASHTAGS = {
+    "Hepsiburada": "#hepsiburada",
+    "Trendyol": "#trendyol",
+    "Amazon TR": "#amazontr",
+    "n11": "#n11",
+    "Pazarama": "#pazarama",
+}
+
 SEARCH_TOPICS = [
     "spor ayakkabı",
     "sırt çantası",
@@ -241,7 +249,6 @@ def extract_meta_content(dom: str, prop: str) -> str:
 
 
 def extract_hepsiburada_discounted_urls(listing_dom: str, history_set: set[str]) -> list[str]:
-    """Menü/afiş alanlarını çıkarır, tekil ürün linklerini bulur ve indirim sinyali olanları öne alır."""
     m_title = re.search(r"<title[^>]*>(.*?)</title>", listing_dom or "", flags=re.I | re.S)
     page_title = strip_tags(m_title.group(1))[:65] if m_title else "(başlık yok)"
     print(f"  Sayfa boyutu: {len(listing_dom)} | Başlık: '{page_title}'")
@@ -548,7 +555,6 @@ def get_single_product(history: list[str]):
     verified = []
     checked_urls = set()
 
-    # Önce bol indirimli arama kategorileri, yedek olarak Günün Fırsatı
     sources = []
     for topic in random.sample(SEARCH_TOPICS, k=4):
         sources.append(
@@ -588,15 +594,47 @@ def get_single_product(history: list[str]):
     return verified[0]
 
 
+def merge_viral_hashtags(raw_tags: str, store_name: str) -> str:
+    base = [
+        "#keşfet",
+        "#keşfetteyiz",
+        "#indirim",
+        "#fırsat",
+        "#kampanya",
+        "#indirimhaberleri",
+        "#fırsatürünleri",
+        "#alışveriş",
+    ]
+    store_tag = STORE_HASHTAGS.get(store_name)
+    if store_tag:
+        base.append(store_tag)
+
+    extracted = re.findall(r"#[A-Za-z0-9_ÇĞİÖŞÜçğıöşü]+", raw_tags or "")
+    final = []
+    seen = set()
+    for tag in base + extracted:
+        low = tag.lower()
+        if low == "#tanıtım" or low == "#tanitim":
+            continue
+        if low not in seen:
+            seen.add(low)
+            final.append(tag)
+        if len(final) >= 19:
+            break
+    final.append("#tanıtım")
+    return " ".join(final)
+
+
 def enrich_product_text(product: dict) -> dict:
     default_badge = (
-        f"SEPETTE %{product['discount_pct']} İNDİRİM"
+        f"Sepette %{product['discount_pct']} indirim"
         if "sepette" in product.get("badge_hint", "")
-        else f"SAYFADA %{product['discount_pct']} İNDİRİM"
+        else f"Sayfada %{product['discount_pct']} indirim"
     )
     try:
         client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
         prompt = f"""
+        Sen Türkiye'de yüksek izlenen Instagram Reels indirim içerikleri üreten bir uzmansın.
         Tekil Ürün: {product['title']}
         Mağaza: {product['store']}
         Güncel Fiyat: {product['price']}
@@ -604,13 +642,13 @@ def enrich_product_text(product: dict) -> dict:
 
         KURALLAR:
         - Fiyat veya teknik özellik uydurma.
-        - "Son 30 günün en düşüğü" gibi kanıtlanmamış ifadeler yazma.
+        - "Son 30 günün en düşüğü" gibi kanıtlanmamış iddialar yazma.
         - SADECE JSON dön:
         {{
-          "headline": "Ürünü anlatan 2 veya 3 kelimelik vurucu Türkçe başlık (Ör: EVDE KAHVE KEYFİ)",
+          "headline": "Ürünü anlatan 3-5 kelimelik, 2 satıra sığacak çok vurucu Türkçe afiş başlığı (Ör: KOŞU KONFORUNDA BÜYÜK İNDİRİM)",
           "badge": "{default_badge}",
-          "caption": "Bu tekil ürünü ve sayfadaki indirimli fiyatını tanıtan akıcı 2 Türkçe cümle (link yazma)",
-          "hashtags": "#indirim #fırsat #kampanya #keşfet #alisveris + ürüne özel 8 Türkçe hashtag"
+          "caption": "Reels izleyenleri durduracak, ürünü ve sayfadaki fiyat avantajını anlatan akıcı 2 Türkçe cümle (link yazma)",
+          "hashtags": "Bu ürüne, markasına, kullanım alanına ve hedef kitlesine özel Instagram Türkiye'de en çok görüntülenme ve keşfet getiren 10 adet Türkçe hashtag (sadece #etiket şeklinde boşluklu)"
         }}
         """
         res = client.models.generate_content(model=GEMINI_MODEL, contents=prompt)
@@ -621,16 +659,17 @@ def enrich_product_text(product: dict) -> dict:
             "caption",
             f"🔥 {product['title']} şimdi {product['store']} mağazasında {product['old_price']} yerine {product['price']}!",
         )
-        tags = data.get("hashtags", "#indirim #fırsat #kampanya #keşfet #alisveris #ürünönerisi")
-        product["full_caption"] = f"{cap}\n\n🔗 Ürün linki hikayede!\n\n{tags} #tanıtım"
+        tags = merge_viral_hashtags(data.get("hashtags", ""), product["store"])
+        product["full_caption"] = f"{cap}\n\n🔗 Ürün linki hikayede!\n\n{tags}"
     except Exception as exc:
         print(f"[UYARI] Gemini metin fallback: {type(exc).__name__}")
         product["headline"] = "GÜNÜN FIRSAT ÜRÜNÜ"
         product["badge"] = default_badge
+        tags = merge_viral_hashtags("#ürünönerisi #indirimliürünler #gününfırsatı", product["store"])
         product["full_caption"] = (
             f"🔥 {product['title']} şimdi {product['store']} mağazasında "
             f"{product['old_price']} yerine {product['price']}!\n\n"
-            f"🔗 Ürün linki hikayede!\n\n#indirim #fırsat #kampanya #keşfet #tanıtım"
+            f"🔗 Ürün linki hikayede!\n\n{tags}"
         )
     return product
 
@@ -642,70 +681,138 @@ def load_font(path: str, size: int):
         return ImageFont.load_default()
 
 
+def build_gradient_bg(W: int, H: int) -> Image.Image:
+    """Örnek görseldeki sıcak turuncu-sarı-kırmızı geçişli arka planı pürüzsüz üretir."""
+    sw, sh = 90, 160
+    small = Image.new("RGB", (sw, sh))
+    px = small.load()
+
+    tl, tr = (248, 86, 38), (255, 198, 40)
+    ml, mr = (246, 78, 54), (252, 134, 42)
+    bl, br = (224, 34, 68), (222, 32, 66)
+
+    for y in range(sh):
+        vy = y / (sh - 1)
+        if vy < 0.5:
+            t = vy / 0.5
+            left = tuple(tl[i] + (ml[i] - tl[i]) * t for i in range(3))
+            right = tuple(tr[i] + (mr[i] - tr[i]) * t for i in range(3))
+        else:
+            t = (vy - 0.5) / 0.5
+            left = tuple(ml[i] + (bl[i] - ml[i]) * t for i in range(3))
+            right = tuple(mr[i] + (br[i] - mr[i]) * t for i in range(3))
+        for x in range(sw):
+            vx = x / (sw - 1)
+            px[x, y] = tuple(int(left[i] + (right[i] - left[i]) * vx) for i in range(3))
+
+    return small.resize((W, H), Image.Resampling.BICUBIC)
+
+
 def create_media(product: dict):
     W, H = 1080, 1920
-    bg = Image.new("RGB", (W, H), (255, 138, 30))
+    bg = build_gradient_bg(W, H)
     draw = ImageDraw.Draw(bg)
-    top_c, mid_c, bot_c = (255, 148, 26), (252, 82, 48), (229, 36, 53)
-    for y in range(H):
-        ratio = (y / (H / 2)) if y < H // 2 else ((y - H / 2) / (H / 2))
-        c1, c2 = (top_c, mid_c) if y < H // 2 else (mid_c, bot_c)
-        draw.line([(0, y), (W, y)], fill=tuple(int(c1[i] + (c2[i] - c1[i]) * ratio) for i in range(3)))
 
     bold_path = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
     reg_path = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
-    fpill = load_font(bold_path, 34)
+
+    fpill = load_font(bold_path, 32)
     fhead = load_font(bold_path, 56)
-    ftitle = load_font(bold_path, 36)
-    fold = load_font(reg_path, 36)
-    fprice = load_font(bold_path, 70)
-    fbtn = load_font(bold_path, 40)
-    ftag = load_font(bold_path, 42)
+    ftitle = load_font(bold_path, 38)
+    fbadge = load_font(bold_path, 32)
+    fbtn = load_font(bold_path, 34)
+    ftag = load_font(reg_path, 26)
 
-    draw.rounded_rectangle([65, 65, 395, 145], radius=40, fill=(214, 72, 24))
-    draw.text((230, 105), "kup10 indirim", fill=(255, 255, 255), font=fpill, anchor="mm")
-    draw.rounded_rectangle([720, 65, 1015, 145], radius=40, fill=(255, 255, 255))
-    draw.text((867, 105), product["store"], fill=(242, 101, 34), font=fpill, anchor="mm")
+    # 1) Üst etiketler (Instagram Story üst barının altında temiz konum)
+    draw.rounded_rectangle([58, 245, 330, 320], radius=37, fill=(204, 65, 32))
+    draw.text((194, 282), "kup10 indirim", fill=(255, 255, 255), font=fpill, anchor="mm")
 
-    h_lines = textwrap.wrap(product["headline"].upper(), width=18)[:2]
+    # Sağ üstteki mağaza etiketi hangi mağazadan geldiyse ona göre otomatik genişler ve yazar
+    store_name = str(product.get("store", "Mağaza")).strip()
+    sb = draw.textbbox((0, 0), store_name, font=fpill)
+    sw = max(195, (sb[2] - sb[0]) + 72)
+    sx1 = 1022 - sw
+    draw.rounded_rectangle([sx1, 245, 1022, 320], radius=37, fill=(255, 255, 255))
+    draw.text(((sx1 + 1022) // 2, 282), store_name, fill=(238, 92, 38), font=fpill, anchor="mm")
+
+    # 2) Ana başlık (2 satır, beyaz kalın)
+    h_lines = textwrap.wrap(product["headline"].upper(), width=22)[:2]
     if len(h_lines) == 1:
-        draw.text((W // 2, 265), h_lines[0], fill=(255, 255, 255), font=fhead, anchor="mm")
+        draw.text((W // 2, 430), h_lines[0], fill=(255, 255, 255), font=fhead, anchor="mm")
     else:
-        draw.text((W // 2, 230), h_lines[0], fill=(255, 255, 255), font=fhead, anchor="mm")
-        draw.text((W // 2, 300), h_lines[1], fill=(255, 255, 255), font=fhead, anchor="mm")
+        draw.text((W // 2, 395), h_lines[0], fill=(255, 255, 255), font=fhead, anchor="mm")
+        draw.text((W // 2, 468), h_lines[1], fill=(255, 255, 255), font=fhead, anchor="mm")
 
-    draw.rounded_rectangle([65, 390, W - 65, 1365], radius=55, fill=(255, 255, 255))
-    draw.rounded_rectangle([180, 435, W - 180, 930], radius=30, fill=(255, 255, 255), outline=(235, 235, 238), width=3)
+    # 3) Beyaz ürün kartı (aşağı çekilmiş ferah yerleşim)
+    draw.rounded_rectangle([58, 530, W - 58, 1545], radius=52, fill=(255, 255, 255))
+
+    # Ürün fotoğraf alanı
+    box_x1, box_y1, box_x2, box_y2 = 235, 570, W - 235, 1140
+    draw.rounded_rectangle([box_x1, box_y1, box_x2, box_y2], radius=18, fill=(246, 246, 248))
 
     cover = product["pil_img"].copy()
-    cover.thumbnail((680, 465), Image.Resampling.LANCZOS)
-    bg.paste(cover, ((W - cover.width) // 2, 435 + (495 - cover.height) // 2))
+    cover.thumbnail((580, 540), Image.Resampling.LANCZOS)
+    px_img = (W - cover.width) // 2
+    py_img = box_y1 + ((box_y2 - box_y1) - cover.height) // 2
+    bg.paste(cover, (px_img, py_img))
 
-    title_lines = textwrap.wrap(product["title"], width=34)[:2]
-    draw.text((W // 2, 990), title_lines[0], fill=(30, 30, 35), font=ftitle, anchor="mm")
-    if len(title_lines) > 1:
-        draw.text((W // 2, 1040), title_lines[1], fill=(30, 30, 35), font=ftitle, anchor="mm")
+    # 4) Ürün başlığı (2 satır)
+    title_lines = textwrap.wrap(product["title"], width=31)[:2]
+    if len(title_lines) == 1:
+        draw.text((W // 2, 1222), title_lines[0], fill=(26, 26, 30), font=ftitle, anchor="mm")
+    else:
+        draw.text((W // 2, 1198), title_lines[0], fill=(26, 26, 30), font=ftitle, anchor="mm")
+        draw.text((W // 2, 1250), title_lines[1], fill=(26, 26, 30), font=ftitle, anchor="mm")
 
+    # 5) Fiyatlar yan yana (Solda büyük kırmızı güncel fiyat, sağda üzeri çizili gri eski fiyat)
+    cur_txt = product["price"]
     old_txt = product["old_price"]
-    bbox = draw.textbbox((W // 2, 1105), old_txt, font=fold, anchor="mm")
-    draw.text((W // 2, 1105), old_txt, fill=(135, 135, 145), font=fold, anchor="mm")
-    draw.line([(bbox[0] - 8, 1105), (bbox[2] + 8, 1105)], fill=(135, 135, 145), width=3)
+    price_size, old_size = 72, 38
+    fprice = load_font(bold_path, price_size)
+    fold = load_font(reg_path, old_size)
+    gap = 24
 
-    draw.text((W // 2, 1180), product["price"], fill=(232, 68, 42), font=fprice, anchor="mm")
-    draw.rounded_rectangle([200, 1255, W - 200, 1322], radius=32, fill=(253, 237, 232))
-    draw.text((W // 2, 1288), product["badge"].upper(), fill=(216, 67, 21), font=fpill, anchor="mm")
+    cb = draw.textbbox((0, 0), cur_txt, font=fprice)
+    ob = draw.textbbox((0, 0), old_txt, font=fold)
+    total_w = (cb[2] - cb[0]) + gap + (ob[2] - ob[0])
+    if total_w > 860:
+        fprice = load_font(bold_path, 58)
+        fold = load_font(reg_path, 32)
+        cb = draw.textbbox((0, 0), cur_txt, font=fprice)
+        ob = draw.textbbox((0, 0), old_txt, font=fold)
+        total_w = (cb[2] - cb[0]) + gap + (ob[2] - ob[0])
 
-    # Tıklanabilir StoryLink etiketi (x=0.5, y=0.76) bu siyah butonun tam ortasına oturur.
-    draw.rounded_rectangle([300, 1410, W - 300, 1515], radius=52, fill=(32, 24, 24))
-    draw.text((W // 2, 1462), "ÜRÜNÜ İNCELE", fill=(255, 255, 255), font=fbtn, anchor="mm")
-    draw.text((W // 2, 1820), "#tanıtım", fill=(255, 255, 255), font=ftag, anchor="mm")
+    cur_w = cb[2] - cb[0]
+    old_w = ob[2] - ob[0]
+    start_x = (W - total_w) // 2
+    price_y = 1352
+
+    draw.text((start_x, price_y), cur_txt, fill=(229, 42, 54), font=fprice, anchor="lm")
+    old_x = start_x + cur_w + gap
+    old_y = price_y + 10
+    draw.text((old_x, old_y), old_txt, fill=(130, 130, 138), font=fold, anchor="lm")
+    draw.line([(old_x - 6, old_y), (old_x + old_w + 6, old_y)], fill=(130, 130, 138), width=3)
+
+    # 6) İndirim rozeti (yumuşak pembe-turuncu kapsül)
+    badge_txt = product["badge"]
+    bb = draw.textbbox((0, 0), badge_txt, font=fbadge)
+    bw = min(840, max(440, (bb[2] - bb[0]) + 84))
+    bx1 = (W - bw) // 2
+    draw.rounded_rectangle([bx1, 1425, bx1 + bw, 1495], radius=35, fill=(253, 238, 234))
+    draw.text((W // 2, 1460), badge_txt, fill=(182, 52, 24), font=fbadge, anchor="mm")
+
+    # 7) Siyah 'ÜRÜNÜ İNCELE' butonu (kartın altında, y=1632 -> StoryLink y=0.85)
+    draw.rounded_rectangle([345, 1585, 735, 1680], radius=47, fill=(24, 18, 18))
+    draw.text((W // 2, 1632), "ÜRÜNÜ İNCELE", fill=(255, 255, 255), font=fbtn, anchor="mm")
+
+    # 8) Altta sade #tanıtım
+    draw.text((W // 2, 1852), "#tanıtım", fill=(255, 255, 255), font=ftag, anchor="mm")
 
     story_path, reel_path = "story.jpg", "reel.mp4"
     bg.save(story_path, quality=95)
 
     ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
     try:
-        # Reels uyumluluğu için sessiz ses kanalı ekleyerek 7 sn MP4 üret
         subprocess.run(
             [
                 ffmpeg,
@@ -760,9 +867,10 @@ def publish_story_and_reel(story_path: str, reel_path: str, chosen: dict) -> tup
     print("[YAYIN] 1/2 Tıklanabilir linkli Hikaye yükleniyor...")
     try:
         cl.login_by_sessionid(sid)
+        # Yeni tasarımın siyah 'ÜRÜNÜ İNCELE' butonu y=0.85 merkezinde
         cl.photo_upload_to_story(
             Path(story_path),
-            links=[StoryLink(webUri=chosen["url"], x=0.5, y=0.76, width=0.45, height=0.07)],
+            links=[StoryLink(webUri=chosen["url"], x=0.5, y=0.85, width=0.40, height=0.06)],
         )
         story_ok = True
         print("[YAYIN OK] Tıklanabilir linkli Hikaye yayınlandı!")
@@ -813,31 +921,69 @@ def publish_story_and_reel(story_path: str, reel_path: str, chosen: dict) -> tup
     return story_ok, reel_ok
 
 
+def probe_akakce_seller_mechanism():
+    """Diğer 4 mağazayı (Trendyol, Amazon TR, n11, Pazarama) eklemek için Akakçe buton yapısını inceler."""
+    print("\n--- DİĞER MAĞAZALAR İÇİN AKAKÇE LİNK İNCELEMESİ ---")
+    try:
+        r = requests.get(
+            "https://www.akakce.com/fiyati-dusen-urunler/",
+            headers={"User-Agent": USER_AGENT, "Accept-Language": "tr-TR,tr;q=0.9"},
+            timeout=15,
+        )
+        m = re.search(r'href=["\']([^"\']+fiyati,\d+\.html)["\']', r.text, flags=re.I)
+        if not m:
+            print("  Ürün bulunamadı.")
+            return
+        prod_url = urljoin("https://www.akakce.com", m.group(1))
+        pr = requests.get(prod_url, headers={"User-Agent": USER_AGENT, "Accept-Language": "tr-TR,tr;q=0.9"}, timeout=15)
+        pr.encoding = "utf-8"
+        text = pr.text
+
+        # #PL içindeki ilk satırın başı ve sonu (tüm data/a/onclick etiketlerini görmek için)
+        m_pl = re.search(r'<ul[^>]+id=["\']PL["\'][^>]*>(.*?)</ul>', text, flags=re.I | re.S)
+        if m_pl:
+            items = re.findall(r"<li[^>]*>.*?</li>", m_pl.group(1), flags=re.I | re.S)
+            if items:
+                full_li = re.sub(r"\s+", " ", items[0]).strip()
+                print(f"  İlk #PL satırı boyutu: {len(full_li)}")
+                print(f"  İlk #PL satırı tamamı: {full_li[:1400]}")
+
+        # Sayfadaki script'lerde /c/ veya satici/redirect geçen kısımları bul
+        hints = re.findall(r'[^\n]{0,60}(?:/c/\?|/r/\?|data-c|data-u|bt_v8|goToSeller)[^\n]{0,80}', text, flags=re.I)
+        print(f"  Script/HTML ipucu sayısı: {len(hints)}")
+        for h in hints[:5]:
+            clean_h = re.sub(r"\s+", " ", h).strip()
+            print(f"    İpucu: {clean_h[:160]}")
+    except Exception as exc:
+        print(f"  İnceleme hatası: {type(exc).__name__}")
+
+
 def main():
     log_system_ready()
     history = load_history()
     chosen = get_single_product(history)
-    if not chosen:
-        return
+    if chosen:
+        chosen = enrich_product_text(chosen)
+        story_path, reel_path = create_media(chosen)
+        print(f"\n[MEDYA OK] {story_path} ve {reel_path} oluşturuldu.")
+        print(
+            f"[SEÇİLEN] {chosen['store']} | {chosen['title']} | "
+            f"{chosen['old_price']} -> {chosen['price']} (%{chosen['discount_pct']})"
+        )
+        print(f"[URL]     {chosen['url']}")
+        print(f"[REELS METNİ]\n{chosen['full_caption']}")
 
-    chosen = enrich_product_text(chosen)
-    story_path, reel_path = create_media(chosen)
-    print(f"\n[MEDYA OK] {story_path} ve {reel_path} oluşturuldu.")
-    print(
-        f"[SEÇİLEN] {chosen['store']} | {chosen['title']} | "
-        f"{chosen['old_price']} -> {chosen['price']} (%{chosen['discount_pct']})"
-    )
-    print(f"[URL]     {chosen['url']}")
+        if not TEST_MODE:
+            story_ok, reel_ok = publish_story_and_reel(story_path, reel_path, chosen)
+            if story_ok or reel_ok:
+                history.append(chosen["url"])
+                save_history(history)
+                print(
+                    f"[TAMAMLANDI] Hikaye={'OK' if story_ok else 'HATA'} | "
+                    f"Reels={'OK' if reel_ok else 'HATA'} | history.json güncellendi."
+                )
 
-    if TEST_MODE:
-        print("[TEST_MODE] Canlı yayın kapalı, işlem burada durdu.")
-        return
-
-    story_ok, reel_ok = publish_story_and_reel(story_path, reel_path, chosen)
-    if story_ok or reel_ok:
-        history.append(chosen["url"])
-        save_history(history)
-        print(f"[TAMAMLANDI] Hikaye={'OK' if story_ok else 'HATA'} | Reels={'OK' if reel_ok else 'HATA'} | history.json güncellendi.")
+    probe_akakce_seller_mechanism()
 
 
 if __name__ == "__main__":
