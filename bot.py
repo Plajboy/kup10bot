@@ -20,37 +20,37 @@ import publisher
 # ==============================================================================
 # TEST MODU:
 # True  -> Instagram'da paylaşım YAPMAZ, sadece ürün/fiyat/görsel testini yapar.
-# False -> Canlı paylaşım yapar (Story + Reels + Profil linki günceller).
+# False -> Canlı paylaşım yapar (Tıklanabilir linkli Story + Resmi API Reels).
 # ==============================================================================
 TEST_MODE = True
 
 HISTORY_FILE = "history.json"
-GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
 MIN_DISCOUNT_PCT = 10
 MAX_DISCOUNT_PCT = 85
 
 STORES = {
     "Trendyol": {
         "site": "trendyol.com",
-        "url_pattern": re.compile(r"^https://(?:www\.)?trendyol\.com/[^?#]+-p-\d+", re.I),
+        "url_pattern": re.compile(r"^https://(?:www\.|m\.)?trendyol\.com/[^?#]+-p-\d+", re.I),
         "blocked_parts": ("/sr", "/butik", "/magaza/", "/tum--urunler", "/arama"),
         "image_domains": ("cdn.dsmcdn.com", "dsmcdn.com", "trendyol.com"),
     },
     "Hepsiburada": {
         "site": "hepsiburada.com",
-        "url_pattern": re.compile(r"^https://(?:www\.)?hepsiburada\.com/[^?#]+-(?:p|pm)-[a-z0-9]+", re.I),
+        "url_pattern": re.compile(r"^https://(?:www\.|m\.)?hepsiburada\.com/[^?#]+-(?:p|pm)-[a-z0-9-]+", re.I),
         "blocked_parts": ("/ara", "/kampanyalar", "/magaza/", "/indirim"),
         "image_domains": ("productimages.hepsiburada.net", "hepsiburada.net", "hepsiburada.com"),
     },
     "Amazon TR": {
         "site": "amazon.com.tr",
-        "url_pattern": re.compile(r"^https://(?:www\.)?amazon\.com\.tr/(?:[^?#]+/)?(?:dp|gp/product)/[A-Z0-9]{10}", re.I),
+        "url_pattern": re.compile(r"^https://(?:www\.|m\.)?amazon\.com\.tr/(?:[^?#]+/)?(?:dp|gp/product)/[A-Z0-9]{10}", re.I),
         "blocked_parts": ("/s?", "/s/", "/gp/bestsellers", "/deals", "/gp/goldbox"),
         "image_domains": ("m.media-amazon.com", "images-eu.ssl-images-amazon.com", "images-na.ssl-images-amazon.com"),
     },
     "n11": {
         "site": "n11.com",
-        "url_pattern": re.compile(r"^https://(?:www\.)?n11\.com/urun/[^?#]+", re.I),
+        "url_pattern": re.compile(r"^https://(?:www\.|m\.)?n11\.com/urun/[^?#]+", re.I),
         "blocked_parts": ("/arama", "/magaza/", "/kampanyalar"),
         "image_domains": (
             "n11scdn.akamaized.net",
@@ -63,7 +63,7 @@ STORES = {
     },
     "Pazarama": {
         "site": "pazarama.com",
-        "url_pattern": re.compile(r"^https://(?:www\.)?pazarama\.com/[^?#]+-p-[a-z0-9-]+", re.I),
+        "url_pattern": re.compile(r"^https://(?:www\.|m\.)?pazarama\.com/[^?#]+-p-[a-z0-9-]+", re.I),
         "blocked_parts": ("/arama", "/magaza/", "/kampanya"),
         "image_domains": ("img.pazarama.com", "cdn.pazarama.com", "pazarama.com"),
     },
@@ -129,7 +129,7 @@ def is_valid_single_product_url(url: str, store_name: str) -> bool:
 
 
 def resolve_grounding_uri(uri: str) -> str:
-    """Google Search grounding yönlendirme linklerini mağaza sunucusuna takılmadan çözer."""
+    """Google Search yönlendirme linklerini mağaza sunucusuna takılmadan çözer."""
     if not uri:
         return ""
     current = uri.strip()
@@ -141,13 +141,15 @@ def resolve_grounding_uri(uri: str) -> str:
         try:
             r = requests.get(current, headers=headers, allow_redirects=False, timeout=10, stream=True)
             loc = r.headers.get("Location")
+            status = r.status_code
             r.close()
-            if loc and 300 <= r.status_code < 400:
+            if loc and 300 <= status < 400:
                 current = urljoin(current, loc)
             else:
+                print(f"  [UYARI] Yönlendirme HTTP {status} döndü, çözülemedi.")
                 break
         except Exception as exc:
-            print(f"  [UYARI] Yönlendirme çözülemedi: {type(exc).__name__}")
+            print(f"  [UYARI] Yönlendirme hatası: {type(exc).__name__}")
             return ""
     return clean_url(current)
 
@@ -350,9 +352,10 @@ def verify_product_page(client: genai.Client, store_name: str, url: str):
                 print("  [ELENDİ] URL Context sayfaya erişemedi.")
                 return None
 
-    data = extract_json_block(getattr(res, "text", ""))
+    raw_text = getattr(res, "text", "") or ""
+    data = extract_json_block(raw_text)
     if not isinstance(data, dict):
-        print("  [ELENDİ] Modelden geçerli JSON gelmedi.")
+        print(f"  [ELENDİ] Modelden geçerli JSON gelmedi. Özet: {raw_text[:180]!r}")
         return None
 
     if not data.get("accessible"):
@@ -373,7 +376,7 @@ def verify_product_page(client: genai.Client, store_name: str, url: str):
     orig_quote = str(data.get("original_price_quote", "")).strip()
 
     if cur_price is None or orig_price is None:
-        print("  [ELENDİ] Güncel fiyat veya eski/liste fiyatı bulunamadı.")
+        print(f"  [ELENDİ] Fiyat eksik (güncel={cur_price}, eski={orig_price}).")
         return None
     if orig_price <= cur_price:
         print(f"  [ELENDİ] Eski fiyat ({orig_price}) güncel fiyattan ({cur_price}) büyük değil.")
@@ -476,7 +479,7 @@ def enrich_product_text(product: dict) -> dict:
             f"🔥 {product['title']} şimdi {product['store']} mağazasında {product['old_price']} yerine {product['price']}!",
         )
         tags = data.get("hashtags", "#indirim #fırsat #kampanya #keşfet #alisveris #ürünönerisi")
-        product["full_caption"] = f"{cap}\n\n🔗 Ürün linki profilde!\n\n{tags} #tanıtım"
+        product["full_caption"] = f"{cap}\n\n🔗 Ürün linki hikayede!\n\n{tags} #tanıtım"
     except Exception as exc:
         print(f"[UYARI] Metin üretimi fallback kullanıyor: {exc}")
         product["headline"] = "GÜNÜN FIRSAT ÜRÜNÜ"
@@ -484,7 +487,7 @@ def enrich_product_text(product: dict) -> dict:
         product["full_caption"] = (
             f"🔥 {product['title']} şimdi {product['store']} mağazasında "
             f"{product['old_price']} yerine {product['price']}!\n\n"
-            f"🔗 Ürün linki profilde!\n\n#indirim #fırsat #kampanya #keşfet #tanıtım"
+            f"🔗 Ürün linki hikayede!\n\n#indirim #fırsat #kampanya #keşfet #tanıtım"
         )
     return product
 
@@ -513,7 +516,7 @@ def create_media(product: dict):
     ftitle = load_font(bold_path, 36)
     fold = load_font(reg_path, 36)
     fprice = load_font(bold_path, 70)
-    fbtn = load_font(bold_path, 38)
+    fbtn = load_font(bold_path, 40)
     ftag = load_font(bold_path, 42)
 
     draw.rounded_rectangle([65, 65, 395, 145], radius=40, fill=(214, 72, 24))
@@ -528,30 +531,30 @@ def create_media(product: dict):
         draw.text((W // 2, 230), h_lines[0], fill=(255, 255, 255), font=fhead, anchor="mm")
         draw.text((W // 2, 300), h_lines[1], fill=(255, 255, 255), font=fhead, anchor="mm")
 
-    draw.rounded_rectangle([65, 390, W - 65, 1375], radius=55, fill=(255, 255, 255))
-    draw.rounded_rectangle([180, 435, W - 180, 935], radius=30, fill=(255, 255, 255), outline=(235, 235, 238), width=3)
+    draw.rounded_rectangle([65, 390, W - 65, 1365], radius=55, fill=(255, 255, 255))
+    draw.rounded_rectangle([180, 435, W - 180, 930], radius=30, fill=(255, 255, 255), outline=(235, 235, 238), width=3)
 
     cover = product["pil_img"].copy()
-    cover.thumbnail((680, 470), Image.Resampling.LANCZOS)
-    bg.paste(cover, ((W - cover.width) // 2, 435 + (500 - cover.height) // 2))
+    cover.thumbnail((680, 465), Image.Resampling.LANCZOS)
+    bg.paste(cover, ((W - cover.width) // 2, 435 + (495 - cover.height) // 2))
 
     title_lines = textwrap.wrap(product["title"], width=34)[:2]
-    draw.text((W // 2, 995), title_lines[0], fill=(30, 30, 35), font=ftitle, anchor="mm")
+    draw.text((W // 2, 990), title_lines[0], fill=(30, 30, 35), font=ftitle, anchor="mm")
     if len(title_lines) > 1:
-        draw.text((W // 2, 1045), title_lines[1], fill=(30, 30, 35), font=ftitle, anchor="mm")
+        draw.text((W // 2, 1040), title_lines[1], fill=(30, 30, 35), font=ftitle, anchor="mm")
 
-    # Sayfadaki eski/liste fiyatı (üzeri çizili)
     old_txt = product["old_price"]
-    bbox = draw.textbbox((W // 2, 1112), old_txt, font=fold, anchor="mm")
-    draw.text((W // 2, 1112), old_txt, fill=(135, 135, 145), font=fold, anchor="mm")
-    draw.line([(bbox[0] - 8, 1112), (bbox[2] + 8, 1112)], fill=(135, 135, 145), width=3)
+    bbox = draw.textbbox((W // 2, 1105), old_txt, font=fold, anchor="mm")
+    draw.text((W // 2, 1105), old_txt, fill=(135, 135, 145), font=fold, anchor="mm")
+    draw.line([(bbox[0] - 8, 1105), (bbox[2] + 8, 1105)], fill=(135, 135, 145), width=3)
 
-    draw.text((W // 2, 1188), product["price"], fill=(232, 68, 42), font=fprice, anchor="mm")
-    draw.rounded_rectangle([200, 1265, W - 200, 1332], radius=32, fill=(253, 237, 232))
-    draw.text((W // 2, 1298), product["badge"].upper(), fill=(216, 67, 21), font=fpill, anchor="mm")
+    draw.text((W // 2, 1180), product["price"], fill=(232, 68, 42), font=fprice, anchor="mm")
+    draw.rounded_rectangle([200, 1255, W - 200, 1322], radius=32, fill=(253, 237, 232))
+    draw.text((W // 2, 1288), product["badge"].upper(), fill=(216, 67, 21), font=fpill, anchor="mm")
 
-    draw.rounded_rectangle([210, 1430, W - 210, 1535], radius=52, fill=(32, 24, 24))
-    draw.text((W // 2, 1482), "ÜRÜN LİNKİ PROFİLDE", fill=(255, 255, 255), font=fbtn, anchor="mm")
+    # Tıklanabilir StoryLink etiketi (x=0.5, y=0.76) bu butonun tam ortasına oturur.
+    draw.rounded_rectangle([300, 1410, W - 300, 1515], radius=52, fill=(32, 24, 24))
+    draw.text((W // 2, 1462), "ÜRÜNÜ İNCELE", fill=(255, 255, 255), font=fbtn, anchor="mm")
     draw.text((W // 2, 1820), "#tanıtım", fill=(255, 255, 255), font=ftag, anchor="mm")
 
     story_path, reel_path = "story.jpg", "reel.mp4"
@@ -579,6 +582,46 @@ def create_media(product: dict):
     return story_path, reel_path
 
 
+def publish_story_and_reel(story_path: str, reel_path: str, chosen: dict) -> bool:
+    sid = os.environ.get("IG_SESSIONID", "").strip()
+    if not sid:
+        raise RuntimeError("IG_SESSIONID tanımlı değil; tıklanabilir linkli Hikaye paylaşılamaz.")
+
+    from instagrapi import Client
+    from instagrapi.types import StoryLink
+
+    cl = Client()
+    cl.login_by_sessionid(sid)
+    cl.photo_upload_to_story(
+        story_path,
+        links=[StoryLink(webUri=chosen["url"], x=0.5, y=0.76, width=0.45, height=0.07)],
+    )
+    print("[YAYIN OK] Tıklanabilir linkli Story yayınlandı.")
+
+    _, reel_url = publisher.upload_assets(story_path, reel_path)
+    token = os.environ["IG_ACCESS_TOKEN"].strip()
+    ig_id = os.environ["IG_USER_ID"].strip()
+
+    reel = publisher.checked_json(
+        requests.post(
+            f"{publisher.GRAPH}/{ig_id}/media",
+            data={
+                "media_type": "REELS",
+                "video_url": reel_url,
+                "caption": chosen["full_caption"],
+                "share_to_feed": "true",
+                "access_token": token,
+            },
+            timeout=40,
+        ),
+        "Reels konteyneri oluşturulamadı",
+    )
+    publisher.poll_container(reel["id"], token)
+    reel_result = publisher.publish_container(reel["id"], ig_id, token)
+    print("[YAYIN OK] Reels yayınlandı.")
+    return bool(reel_result.get("id"))
+
+
 def main():
     log_environment()
     history = load_history()
@@ -603,19 +646,10 @@ def main():
         print("===================================================================")
         return
 
-    published = publisher.publish_instagram_media(
-        story_path=story_path,
-        reel_path=reel_path,
-        product_url=chosen["url"],
-        caption=chosen["full_caption"],
-        title=chosen["title"],
-    )
-    if published:
+    if publish_story_and_reel(story_path, reel_path, chosen):
         history.append(chosen["url"])
         save_history(history)
-        print("[YAYIN OK] Story ve Reels yayınlandı, history.json güncellendi.")
-    else:
-        print("[YAYIN UYARI] Yayın tamamlanamadığı için history.json güncellenmedi.")
+        print("[YAYIN OK] history.json güncellendi.")
 
 
 if __name__ == "__main__":
