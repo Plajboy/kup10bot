@@ -29,7 +29,7 @@ TEST_MODE = False
 HISTORY_FILE = "history.json"
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
 MIN_DISCOUNT_PCT = 10
-MAX_DISCOUNT_PCT = 85
+MAX_DISCOUNT_PCT = 65
 
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -40,6 +40,13 @@ PRODUCT_URL_RE = re.compile(r"^https://www\.hepsiburada\.com/[^?#]+-(?:p|pm)-[a-
 TL_PRICE_RE = re.compile(r"(\d{1,3}(?:\.\d{3})*(?:,\d{1,2})?|\d+(?:,\d{1,2})?)\s*(?:TL|₺)", re.I)
 PLAIN_PRICE_RE = re.compile(r"^\s*(\d{1,3}(?:\.\d{3})*(?:,\d{1,2})?|\d+(?:,\d{1,2})?)\s*(?:TL|₺)?\s*$", re.I)
 VOID_TAGS = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
+
+# Fiyat bloğu içinde geçerse ürün fiyatı olmayan tutarları temizlemek için desenler
+NOISE_PRICE_PATTERNS = [
+    re.compile(r"\d+\s*[x×]\s*\d[\d.,]*\s*(?:TL|₺)?", re.I),
+    re.compile(r"(?:kazanc\w*|tasarruf\w*|kupon\w*|hepsipara|kargo|puan|iade)\s*(?:gör|fırsatı|indirimi|tutarı)?\s*[:\-]?\s*\d[\d.,]*\s*(?:TL|₺)?", re.I),
+    re.compile(r"\d[\d.,]*\s*(?:TL|₺)\s*(?:kazan\w*|indirim|kupon|hepsipara|kargo|puan|üzeri|altı|iade|tasarruf|taksit)", re.I),
+]
 
 STORE_HASHTAGS = {
     "Hepsiburada": "#hepsiburada",
@@ -159,28 +166,40 @@ def parse_tr_number(val):
         return None
 
 
-def extract_tl_prices(text: str, allow_plain: bool = False) -> list[float]:
+def sanitize_price_text(text: str) -> str:
     clean = re.sub(r"\s+", " ", html.unescape(text or "")).strip()
     clean = re.sub(r"\s*,\s*", ",", clean)
+    for pat in NOISE_PRICE_PATTERNS:
+        clean = pat.sub(" ", clean)
+    return re.sub(r"\s+", " ", clean).strip()
+
+
+def extract_tl_prices(text: str, allow_plain: bool = False) -> list[float]:
+    clean = sanitize_price_text(text)
+    if not clean:
+        return []
     prices = []
     for m in TL_PRICE_RE.finditer(clean):
         val = parse_tr_number(m.group(1))
         if val and val >= 10:
             prices.append(val)
-    if not prices and allow_plain and len(clean) <= 30 and "%" not in clean and "taksit" not in clean.lower():
-        m2 = PLAIN_PRICE_RE.match(clean)
-        if m2:
-            val = parse_tr_number(m2.group(1))
-            if val and val >= 10:
-                prices.append(val)
+    if not prices and allow_plain and len(clean) <= 30 and "%" not in clean:
+        low = clean.lower()
+        if not any(w in low for w in ("taksit", "kazanc", "kupon", "kargo", "hepsipara", "puan")):
+            m2 = PLAIN_PRICE_RE.match(clean)
+            if m2:
+                val = parse_tr_number(m2.group(1))
+                if val and val >= 10:
+                    prices.append(val)
     return prices
 
 
 def format_tr_price(price: float) -> str:
-    if abs(price - round(price)) < 0.01:
-        formatted = f"{int(round(price)):,}".replace(",", ".")
+    cents = int(round(price * 100))
+    if cents % 100 == 0:
+        formatted = f"{cents // 100:,}".replace(",", ".")
     else:
-        formatted = f"{price:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+        formatted = f"{cents / 100:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
     return f"{formatted} TL"
 
 
@@ -286,7 +305,7 @@ def extract_hepsiburada_discounted_urls(listing_dom: str, history_set: set[str])
                 if MIN_DISCOUNT_PCT <= calc_pct <= MAX_DISCOUNT_PCT:
                     score = max(score, calc_pct)
 
-            if score == 0 and any(k in snippet.lower() for k in ("prev-price", "checkout-price", "sepette")):
+            if score == 0 and any(k in snippet.lower() for k in ("prev-price", "checkout-price", "sepette", "premium ile")):
                 score = 5
 
             if score > found.get(full, -1):
@@ -323,6 +342,8 @@ def extract_hepsiburada_discounted_urls(listing_dom: str, history_set: set[str])
 
 
 class ProductPriceParser(HTMLParser):
+    """Ürün sayfasındaki gerçek fiyat etiketlerini okur; buton içindeki 'Kazancımı gör' metinlerini atlar."""
+
     TARGET_TIDS = {
         "checkout-price",
         "price-current-price",
@@ -337,6 +358,7 @@ class ProductPriceParser(HTMLParser):
         super().__init__()
         self.active = []
         self.captured = {}
+        self.button_depth = 0
 
     def handle_starttag(self, tag, attrs):
         t = tag.lower()
@@ -345,6 +367,9 @@ class ProductPriceParser(HTMLParser):
         attr_map = {k.lower(): (v or "") for k, v in attrs}
         tid = attr_map.get("data-test-id", "").strip().lower()
         elem_id = attr_map.get("id", "").strip()
+
+        if t == "button":
+            self.button_depth += 1
 
         key = None
         if tid in self.TARGET_TIDS:
@@ -362,7 +387,7 @@ class ProductPriceParser(HTMLParser):
                     item["depth"] += 1
 
     def handle_data(self, data):
-        if not data or not self.active:
+        if not data or not self.active or self.button_depth > 0:
             return
         for item in self.active:
             if len(item["parts"]) < 40:
@@ -370,6 +395,8 @@ class ProductPriceParser(HTMLParser):
 
     def handle_endtag(self, tag):
         t = tag.lower()
+        if t == "button" and self.button_depth > 0:
+            self.button_depth -= 1
         if not self.active:
             return
         for idx in range(len(self.active) - 1, -1, -1):
@@ -383,13 +410,91 @@ class ProductPriceParser(HTMLParser):
                         self.captured.setdefault(finished["key"], []).append(txt)
 
 
-def first_valid_prices(captured: dict, keys: list[str]) -> list[float]:
+def first_single_price(captured: dict, keys: list[str]):
+    """İlgili fiyat etiketindeki ilk temiz fiyatı döndürür (kazanç/taksit gürültüsü ayıklanmış)."""
     for k in keys:
         for txt in captured.get(k, []):
             prices = extract_tl_prices(txt, allow_plain=True)
             if prices:
-                return prices
-    return []
+                return prices[0]
+    return None
+
+
+def extract_page_traps_and_premium(dom: str):
+    """Sayfanın ana fiyat bölgesindeki 'Kazancımı gör', taksit ve 'Premium ile X TL' değerlerini ayırır."""
+    # Ana ürün alanını yakala (fiyat bloğu etrafı)
+    m_anchor = re.search(r'data-test-id=["\'](?:default-price|price-current-price|checkout-price)["\']', dom, flags=re.I)
+    if m_anchor:
+        region_html = dom[max(0, m_anchor.start() - 1200) : min(len(dom), m_anchor.end() + 6000)]
+    else:
+        region_html = dom[:60000]
+
+    region_txt = re.sub(r"\s*,\s*", ",", strip_tags(region_html))
+
+    # 1) "Kazancımı gör 360 TL" / "360 TL kazanç" tutarlarını yakala
+    savings = set()
+    for m in re.finditer(r"kazanc\w*\s*(?:gör)?\s*[:\-]?\s*(\d[\d.,]*)\s*(?:TL|₺)", region_txt, flags=re.I):
+        v = parse_tr_number(m.group(1))
+        if v:
+            savings.add(v)
+    for m in re.finditer(r"(\d[\d.,]*)\s*(?:TL|₺)\s*(?:kazan\w*|kupon)", region_txt, flags=re.I):
+        v = parse_tr_number(m.group(1))
+        if v:
+            savings.add(v)
+
+    # 2) "3 x 600 TL" taksit tutarlarını yakala
+    installments = set()
+    for m in re.finditer(r"\d+\s*[x×]\s*(\d[\d.,]*)\s*(?:TL|₺)", region_txt, flags=re.I):
+        v = parse_tr_number(m.group(1))
+        if v:
+            installments.add(v)
+
+    # 3) "Premium ile 1.439,99 TL" fiyatını yakala
+    premium_price = None
+    m_prem = re.search(
+        r"Premium\s+ile\s+(\d{1,3}(?:\.\d{3})*(?:,\d{1,2})?|\d+(?:,\d{1,2})?)\s*(?:TL|₺)",
+        region_txt,
+        flags=re.I,
+    )
+    if m_prem:
+        premium_price = parse_tr_number(m_prem.group(1))
+
+    return savings, installments, premium_price
+
+
+def validate_price_pair(cur: float, orig: float, ld_price, savings: set[float], installments: set[float]) -> bool:
+    """Kazanç tutarı, taksit veya saçma indirim oranı gibi tüm yanlış okuma ihtimallerini eler."""
+    if not cur or not orig or orig <= cur or cur < 25:
+        return False
+
+    # JSON-LD ürün fiyatı biliniyorsa en az bir fiyat onunla uyuşmalı
+    if ld_price:
+        near_cur = abs(cur - ld_price) <= max(2.0, ld_price * 0.03)
+        near_orig = abs(orig - ld_price) <= max(2.0, ld_price * 0.03)
+        if not (near_cur or near_orig):
+            return False
+        if cur < ld_price * 0.35:
+            return False
+
+    # KRİTİK KORUMA: Seçilen güncel fiyat, "Kazancımı gör X TL" tutarıyla aynıysa
+    # ve (eski - yeni) farkı o tutara eşit DEĞİLSE kazancı fiyat sanmışızdır -> REDDET!
+    diff = orig - cur
+    for s_val in savings:
+        if abs(cur - s_val) <= max(2.0, s_val * 0.02) and abs(diff - s_val) > max(3.0, s_val * 0.03):
+            print(f"    [GÜVENLİK] {cur} TL kazanç tutarı ({s_val} TL) ile çakıştı, reddedildi.")
+            return False
+
+    # Taksit tutarını (ör: 3 x 600 TL -> 600 TL) fiyat sanma koruması
+    for inst_val in installments:
+        if abs(cur - inst_val) <= 1.0 and (ld_price is None or abs(cur - ld_price) > 2.0):
+            print(f"    [GÜVENLİK] {cur} TL taksit tutarı ({inst_val} TL) ile çakıştı, reddedildi.")
+            return False
+
+    pct = round(((orig - cur) / orig) * 100)
+    if pct < MIN_DISCOUNT_PCT or pct > MAX_DISCOUNT_PCT:
+        return False
+
+    return True
 
 
 def extract_hepsiburada_prices(dom: str, ld_price):
@@ -397,34 +502,37 @@ def extract_hepsiburada_prices(dom: str, ld_price):
     parser.feed(dom)
     cap = parser.captured
 
-    checkout_list = first_valid_prices(cap, ["checkout-price"])
-    cur_list = first_valid_prices(cap, ["price-current-price", "final-price", "default-price"])
-    orig_list = first_valid_prices(cap, ["prev-price", "price-prev-price", "original-price", "id:originalPrice"])
-    del_list = first_valid_prices(cap, ["tag:del"])
+    savings, installments, premium_price = extract_page_traps_and_premium(dom)
 
-    dom_checkout = min(checkout_list) if checkout_list else None
-    dom_cur = min(cur_list) if cur_list else None
-    dom_orig = max(orig_list) if orig_list else (max(del_list) if del_list else None)
+    dom_checkout = first_single_price(cap, ["checkout-price"])
+    dom_cur = first_single_price(cap, ["price-current-price", "final-price", "default-price"])
+    dom_orig = first_single_price(cap, ["prev-price", "price-prev-price", "original-price", "id:originalPrice"])
+    dom_del = first_single_price(cap, ["tag:del"])
+    if dom_orig is None:
+        dom_orig = dom_del
 
-    def near_ld(val: float) -> bool:
-        return ld_price is None or abs(val - ld_price) <= max(2.0, ld_price * 0.03)
-
-    if dom_checkout and dom_orig and dom_orig > dom_checkout and (near_ld(dom_orig) or near_ld(dom_checkout)):
-        return dom_checkout, dom_orig, "sepette-indirim"
-
+    candidates = []
+    # 1) Sepette indirim (en güçlü indirim sinyali)
+    if dom_checkout and dom_orig and dom_orig > dom_checkout:
+        candidates.append((dom_checkout, dom_orig, "sepette-indirim"))
     if dom_checkout and ld_price and ld_price > dom_checkout:
-        return dom_checkout, ld_price, "sepette-indirim-jsonld"
+        candidates.append((dom_checkout, ld_price, "sepette-indirim-jsonld"))
 
-    if dom_cur and dom_orig and dom_orig > dom_cur and (near_ld(dom_cur) or near_ld(dom_orig)):
-        return dom_cur, dom_orig, "liste-indirimi"
-
-    if len(cur_list) >= 2:
-        low_p, high_p = min(cur_list), max(cur_list)
-        if high_p > low_p and (near_ld(low_p) or near_ld(high_p)):
-            return low_p, high_p, "default-price-çift"
-
+    # 2) Doğrudan liste fiyatı indirimi
+    if dom_cur and dom_orig and dom_orig > dom_cur:
+        candidates.append((dom_cur, dom_orig, "liste-indirimi"))
     if ld_price and dom_orig and dom_orig > ld_price:
-        return ld_price, dom_orig, "jsonld+eski-fiyat"
+        candidates.append((ld_price, dom_orig, "jsonld+eski-fiyat"))
+
+    # 3) Hepsiburada Premium indirimi (ör: 1.799,99 TL -> Premium ile 1.439,99 TL)
+    base_price = dom_cur or ld_price
+    if premium_price and base_price and base_price > premium_price:
+        # Eğer sayfada "Kazancımı gör X TL" varsa farkın onunla uyuşması ekstra güven verir
+        candidates.append((premium_price, base_price, "premium-indirim"))
+
+    for cur, orig, src in candidates:
+        if validate_price_pair(cur, orig, ld_price, savings, installments):
+            return cur, orig, src
 
     return None, None, "bulunamadı"
 
@@ -532,7 +640,13 @@ def inspect_hepsiburada_product(url: str):
         print("    [ELENDİ] Ürün fotoğrafı indirilemedi.")
         return None
 
-    badge_hint = "sepette indirim" if "sepette" in source else "liste fiyatından indirim"
+    if "sepette" in source:
+        badge_hint = "sepette indirim"
+    elif "premium" in source:
+        badge_hint = "premium ile indirim"
+    else:
+        badge_hint = "liste fiyatından indirim"
+
     print(
         f"    [KABUL][{source}] {title[:55]} | "
         f"{format_tr_price(orig_price)} -> {format_tr_price(cur_price)} (%{discount_pct})"
@@ -614,7 +728,7 @@ def merge_viral_hashtags(raw_tags: str, store_name: str) -> str:
     seen = set()
     for tag in base + extracted:
         low = tag.lower()
-        if low == "#tanıtım" or low == "#tanitim":
+        if low in ("#tanıtım", "#tanitim"):
             continue
         if low not in seen:
             seen.add(low)
@@ -626,11 +740,14 @@ def merge_viral_hashtags(raw_tags: str, store_name: str) -> str:
 
 
 def enrich_product_text(product: dict) -> dict:
-    default_badge = (
-        f"Sepette %{product['discount_pct']} indirim"
-        if "sepette" in product.get("badge_hint", "")
-        else f"Sayfada %{product['discount_pct']} indirim"
-    )
+    hint = product.get("badge_hint", "")
+    if "sepette" in hint:
+        default_badge = f"Sepette %{product['discount_pct']} indirim"
+    elif "premium" in hint:
+        default_badge = f"Premium ile %{product['discount_pct']} indirim"
+    else:
+        default_badge = f"Sayfada %{product['discount_pct']} indirim"
+
     try:
         client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
         prompt = f"""
@@ -638,7 +755,7 @@ def enrich_product_text(product: dict) -> dict:
         Tekil Ürün: {product['title']}
         Mağaza: {product['store']}
         Güncel Fiyat: {product['price']}
-        Sayfadaki Eski/Liste Fiyatı: {product['old_price']} (%{product['discount_pct']} {product.get('badge_hint', 'indirim')})
+        Sayfadaki Eski/Liste Fiyatı: {product['old_price']} ({default_badge})
 
         KURALLAR:
         - Fiyat veya teknik özellik uydurma.
@@ -646,7 +763,6 @@ def enrich_product_text(product: dict) -> dict:
         - SADECE JSON dön:
         {{
           "headline": "Ürünü anlatan 3-5 kelimelik, 2 satıra sığacak çok vurucu Türkçe afiş başlığı (Ör: KOŞU KONFORUNDA BÜYÜK İNDİRİM)",
-          "badge": "{default_badge}",
           "caption": "Reels izleyenleri durduracak, ürünü ve sayfadaki fiyat avantajını anlatan akıcı 2 Türkçe cümle (link yazma)",
           "hashtags": "Bu ürüne, markasına, kullanım alanına ve hedef kitlesine özel Instagram Türkiye'de en çok görüntülenme ve keşfet getiren 10 adet Türkçe hashtag (sadece #etiket şeklinde boşluklu)"
         }}
@@ -654,7 +770,7 @@ def enrich_product_text(product: dict) -> dict:
         res = client.models.generate_content(model=GEMINI_MODEL, contents=prompt)
         data = extract_json_block(getattr(res, "text", "")) or {}
         product["headline"] = data.get("headline", "GÜNÜN FIRSAT ÜRÜNÜ")
-        product["badge"] = data.get("badge", default_badge)
+        product["badge"] = default_badge
         cap = data.get(
             "caption",
             f"🔥 {product['title']} şimdi {product['store']} mağazasında {product['old_price']} yerine {product['price']}!",
@@ -682,7 +798,6 @@ def load_font(path: str, size: int):
 
 
 def build_gradient_bg(W: int, H: int) -> Image.Image:
-    """Örnek görseldeki sıcak turuncu-sarı-kırmızı geçişli arka planı pürüzsüz üretir."""
     sw, sh = 90, 160
     small = Image.new("RGB", (sw, sh))
     px = small.load()
@@ -723,11 +838,9 @@ def create_media(product: dict):
     fbtn = load_font(bold_path, 34)
     ftag = load_font(reg_path, 26)
 
-    # 1) Üst etiketler (Instagram Story üst barının altında temiz konum)
     draw.rounded_rectangle([58, 245, 330, 320], radius=37, fill=(204, 65, 32))
     draw.text((194, 282), "kup10 indirim", fill=(255, 255, 255), font=fpill, anchor="mm")
 
-    # Sağ üstteki mağaza etiketi hangi mağazadan geldiyse ona göre otomatik genişler ve yazar
     store_name = str(product.get("store", "Mağaza")).strip()
     sb = draw.textbbox((0, 0), store_name, font=fpill)
     sw = max(195, (sb[2] - sb[0]) + 72)
@@ -735,7 +848,6 @@ def create_media(product: dict):
     draw.rounded_rectangle([sx1, 245, 1022, 320], radius=37, fill=(255, 255, 255))
     draw.text(((sx1 + 1022) // 2, 282), store_name, fill=(238, 92, 38), font=fpill, anchor="mm")
 
-    # 2) Ana başlık (2 satır, beyaz kalın)
     h_lines = textwrap.wrap(product["headline"].upper(), width=22)[:2]
     if len(h_lines) == 1:
         draw.text((W // 2, 430), h_lines[0], fill=(255, 255, 255), font=fhead, anchor="mm")
@@ -743,10 +855,8 @@ def create_media(product: dict):
         draw.text((W // 2, 395), h_lines[0], fill=(255, 255, 255), font=fhead, anchor="mm")
         draw.text((W // 2, 468), h_lines[1], fill=(255, 255, 255), font=fhead, anchor="mm")
 
-    # 3) Beyaz ürün kartı (aşağı çekilmiş ferah yerleşim)
     draw.rounded_rectangle([58, 530, W - 58, 1545], radius=52, fill=(255, 255, 255))
 
-    # Ürün fotoğraf alanı
     box_x1, box_y1, box_x2, box_y2 = 235, 570, W - 235, 1140
     draw.rounded_rectangle([box_x1, box_y1, box_x2, box_y2], radius=18, fill=(246, 246, 248))
 
@@ -756,7 +866,6 @@ def create_media(product: dict):
     py_img = box_y1 + ((box_y2 - box_y1) - cover.height) // 2
     bg.paste(cover, (px_img, py_img))
 
-    # 4) Ürün başlığı (2 satır)
     title_lines = textwrap.wrap(product["title"], width=31)[:2]
     if len(title_lines) == 1:
         draw.text((W // 2, 1222), title_lines[0], fill=(26, 26, 30), font=ftitle, anchor="mm")
@@ -764,12 +873,10 @@ def create_media(product: dict):
         draw.text((W // 2, 1198), title_lines[0], fill=(26, 26, 30), font=ftitle, anchor="mm")
         draw.text((W // 2, 1250), title_lines[1], fill=(26, 26, 30), font=ftitle, anchor="mm")
 
-    # 5) Fiyatlar yan yana (Solda büyük kırmızı güncel fiyat, sağda üzeri çizili gri eski fiyat)
     cur_txt = product["price"]
     old_txt = product["old_price"]
-    price_size, old_size = 72, 38
-    fprice = load_font(bold_path, price_size)
-    fold = load_font(reg_path, old_size)
+    fprice = load_font(bold_path, 72)
+    fold = load_font(reg_path, 38)
     gap = 24
 
     cb = draw.textbbox((0, 0), cur_txt, font=fprice)
@@ -793,7 +900,6 @@ def create_media(product: dict):
     draw.text((old_x, old_y), old_txt, fill=(130, 130, 138), font=fold, anchor="lm")
     draw.line([(old_x - 6, old_y), (old_x + old_w + 6, old_y)], fill=(130, 130, 138), width=3)
 
-    # 6) İndirim rozeti (yumuşak pembe-turuncu kapsül)
     badge_txt = product["badge"]
     bb = draw.textbbox((0, 0), badge_txt, font=fbadge)
     bw = min(840, max(440, (bb[2] - bb[0]) + 84))
@@ -801,11 +907,9 @@ def create_media(product: dict):
     draw.rounded_rectangle([bx1, 1425, bx1 + bw, 1495], radius=35, fill=(253, 238, 234))
     draw.text((W // 2, 1460), badge_txt, fill=(182, 52, 24), font=fbadge, anchor="mm")
 
-    # 7) Siyah 'ÜRÜNÜ İNCELE' butonu (kartın altında, y=1632 -> StoryLink y=0.85)
     draw.rounded_rectangle([345, 1585, 735, 1680], radius=47, fill=(24, 18, 18))
     draw.text((W // 2, 1632), "ÜRÜNÜ İNCELE", fill=(255, 255, 255), font=fbtn, anchor="mm")
 
-    # 8) Altta sade #tanıtım
     draw.text((W // 2, 1852), "#tanıtım", fill=(255, 255, 255), font=ftag, anchor="mm")
 
     story_path, reel_path = "story.jpg", "reel.mp4"
@@ -867,7 +971,6 @@ def publish_story_and_reel(story_path: str, reel_path: str, chosen: dict) -> tup
     print("[YAYIN] 1/2 Tıklanabilir linkli Hikaye yükleniyor...")
     try:
         cl.login_by_sessionid(sid)
-        # Yeni tasarımın siyah 'ÜRÜNÜ İNCELE' butonu y=0.85 merkezinde
         cl.photo_upload_to_story(
             Path(story_path),
             links=[StoryLink(webUri=chosen["url"], x=0.5, y=0.85, width=0.40, height=0.06)],
@@ -939,7 +1042,6 @@ def probe_akakce_seller_mechanism():
         pr.encoding = "utf-8"
         text = pr.text
 
-        # #PL içindeki ilk satırın başı ve sonu (tüm data/a/onclick etiketlerini görmek için)
         m_pl = re.search(r'<ul[^>]+id=["\']PL["\'][^>]*>(.*?)</ul>', text, flags=re.I | re.S)
         if m_pl:
             items = re.findall(r"<li[^>]*>.*?</li>", m_pl.group(1), flags=re.I | re.S)
@@ -948,8 +1050,7 @@ def probe_akakce_seller_mechanism():
                 print(f"  İlk #PL satırı boyutu: {len(full_li)}")
                 print(f"  İlk #PL satırı tamamı: {full_li[:1400]}")
 
-        # Sayfadaki script'lerde /c/ veya satici/redirect geçen kısımları bul
-        hints = re.findall(r'[^\n]{0,60}(?:/c/\?|/r/\?|data-c|data-u|bt_v8|goToSeller)[^\n]{0,80}', text, flags=re.I)
+        hints = re.findall(r"[^\n]{0,60}(?:/c/\?|/r/\?|data-c|data-u|bt_v8|goToSeller)[^\n]{0,80}", text, flags=re.I)
         print(f"  Script/HTML ipucu sayısı: {len(hints)}")
         for h in hints[:5]:
             clean_h = re.sub(r"\s+", " ", h).strip()
