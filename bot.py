@@ -249,7 +249,6 @@ def extract_hepsiburada_prices(dom: str, ld_price):
     dom_cur = find_price_by_testid(dom, ["default-price", "price-current-price", "final-price"])
     dom_orig = find_price_by_testid(dom, ["prev-price", "price-prev-price", "original-price"])
 
-    # 1) Sepette indirim (checkout-price < prev-price / jsonld)
     if dom_checkout and dom_orig and dom_orig > dom_checkout:
         if ld_price is None or abs(dom_orig - ld_price) <= max(2.0, ld_price * 0.03):
             return dom_checkout, dom_orig, "sepette-indirim"
@@ -257,7 +256,6 @@ def extract_hepsiburada_prices(dom: str, ld_price):
     if dom_checkout and ld_price and ld_price > dom_checkout:
         return dom_checkout, ld_price, "sepette-indirim-jsonld"
 
-    # 2) Doğrudan liste fiyatı indirimi (default-price < prev-price)
     if dom_cur and dom_orig and dom_orig > dom_cur:
         if (
             ld_price is None
@@ -266,7 +264,6 @@ def extract_hepsiburada_prices(dom: str, ld_price):
         ):
             return dom_cur, dom_orig, "liste-indirimi"
 
-    # 3) HTML id="originalPrice" + JSON-LD
     m_orig_id = re.search(r'id=["\']originalPrice["\'][^>]*>(.*?)</', dom, flags=re.I | re.S)
     if m_orig_id and ld_price:
         orig = parse_tr_number(strip_tags(m_orig_id.group(1)))
@@ -283,7 +280,6 @@ def download_and_validate_image(image_url: str, referer: str):
     if not any(host == d or host.endswith("." + d) for d in ("productimages.hepsiburada.net", "hepsiburada.net", "hepsiburada.com")):
         return None
 
-    # Küçük 375px görsel geldiyse önce daha net 1500px halini dene
     candidates = []
     if "/375/" in image_url:
         candidates.append(image_url.replace("/375/", "/1500/"))
@@ -630,14 +626,16 @@ def probe_akakce_chrome():
         items = re.findall(r"<li[^>]*>.*?</li>", pl_html, flags=re.I | re.S)
         print(f"  Chrome #PL satıcı sayısı: {len(items)}")
         for i, it in enumerate(items[:2], 1):
-            print(f"  Satıcı {i}: {re.sub(r'\\s+', ' ', it).strip()[:450]}")
+            clean_it = re.sub(r"\s+", " ", it).strip()[:450]
+            print(f"  Satıcı {i}: {clean_it}")
 
         c_links = re.findall(r'href=["\']([^"\']*(?:/c/\?|akakce\.com/c/)[^"\']*)["\']', pl_html, flags=re.I)
         print(f"  Chrome /c/ yönlendirme linki sayısı: {len(c_links)}")
         for cl in c_links[:3]:
             full = urljoin("https://www.akakce.com", html.unescape(cl))
             rr = requests.get(full, headers={"User-Agent": USER_AGENT, "Referer": prod_url}, allow_redirects=False, timeout=10)
-            print(f"    -> HTTP {rr.status_code} | Hedef: {rr.headers.get('Location', '')[:120]}")
+            target = rr.headers.get("Location", "")[:120]
+            print(f"    -> HTTP {rr.status_code} | Hedef: {target}")
     except Exception as exc:
         print(f"  Akakçe Chrome kontrol hatası: {type(exc).__name__}: {exc}")
 
