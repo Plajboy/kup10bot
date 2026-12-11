@@ -1,5 +1,7 @@
 import html
 import re
+import shutil
+import subprocess
 from urllib.parse import urljoin
 
 import requests
@@ -11,60 +13,94 @@ UA = (
 HEADERS = {"User-Agent": UA, "Accept-Language": "tr-TR,tr;q=0.9"}
 
 
+def clean_ws(s: str) -> str:
+    return re.sub(r"\s+", " ", s or "").strip()
+
+
+def trace_redirect(url: str, referer: str):
+    cur = url
+    chain = [cur]
+    for _ in range(4):
+        try:
+            r = requests.get(cur, headers={**HEADERS, "Referer": referer}, allow_redirects=False, timeout=10)
+            loc = r.headers.get("Location")
+            if loc and 300 <= r.status_code < 400:
+                cur = urljoin(cur, loc)
+                chain.append(cur)
+                if any(d in cur.lower() for d in ("trendyol.com", "hepsiburada.com", "amazon.com.tr", "n11.com", "pazarama.com")):
+                    break
+            else:
+                chain.append(f"[HTTP {r.status_code}]")
+                break
+        except Exception as exc:
+            chain.append(f"[HATA: {type(exc).__name__}]")
+            break
+    return " -> ".join(chain)
+
+
 def main():
-    url = "https://www.akakce.com/fiyati-dusen-urunler/"
-    r = requests.get(url, headers=HEADERS, timeout=15)
-    print(f"1) Akakçe Fiyatı Düşenler: HTTP {r.status_code} | boyut={len(r.content)}")
+    list_url = "https://www.akakce.com/fiyati-dusen-urunler/"
+    r = requests.get(list_url, headers=HEADERS, timeout=15)
+    r.encoding = "utf-8"
 
-    # Ürün detay linklerini bul (.html ile biten fiyati-xxxx.html tarzı linkler)
-    raw_links = re.findall(r'href=["\']([^"\']+fiyati,\d+\.html)["\']', r.text, flags=re.I)
-    prod_links = []
-    for l in raw_links:
-        full = urljoin("https://www.akakce.com", l)
-        if full not in prod_links:
-            prod_links.append(full)
+    print("--- 1. LİSTE SAYFASINDAKİ İLK ÜRÜN KARTI (FİYAT/İNDİRİM YAPISI) ---")
+    m_li = re.search(r"<li[^>]*>(?:(?!</li).)*?fiyati,\d+\.html(?:(?!</li).)*?</li>", r.text, flags=re.I | re.S)
+    if m_li:
+        print(clean_ws(m_li.group(0))[:1200])
 
-    print(f"2) Bulunan ürün sayfası sayısı: {len(prod_links)}")
-    for p in prod_links[:5]:
-        print(f"   - {p}")
-
-    if not prod_links:
-        sample = sorted(set(re.findall(r'href=["\'](/[^"\']+\.html)["\']', r.text)))[:10]
-        print(f"   Alternatif .html linkleri: {sample}")
+    m_link = re.search(r'href=["\']([^"\']+fiyati,\d+\.html)["\']', r.text, flags=re.I)
+    if not m_link:
+        print("Ürün linki bulunamadı.")
         return
 
-    # İlk 2 ürünün detay sayfasına girip mağaza linklerini ve fiyat/görsel yapısını incele
-    for idx, prod_url in enumerate(prod_links[:2], 1):
-        print(f"\n--- ÜRÜN DETAYI {idx}: {prod_url} ---")
-        pr = requests.get(prod_url, headers=HEADERS, timeout=15)
-        m_title = re.search(r"<h1[^>]*>(.*?)</h1>", pr.text, flags=re.I | re.S)
-        title = re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", "", m_title.group(1)))).strip() if m_title else "(yok)"
-        m_og = re.search(r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)["\']', pr.text, flags=re.I)
-        og_img = m_og.group(1) if m_og else "(yok)"
-        print(f"  Başlık : {title[:80]}")
-        print(f"  Görsel : {og_img}")
+    prod_url = urljoin("https://www.akakce.com", m_link.group(1))
+    print(f"\n--- 2. ÜRÜN SAYFASI SATICI LİSTESİ: {prod_url} ---")
+    pr = requests.get(prod_url, headers=HEADERS, timeout=15)
+    pr.encoding = "utf-8"
+    page_html = pr.text
 
-        # Mağaza isimleri geçiyor mu?
-        found_stores = [s for s in ("Trendyol", "Hepsiburada", "Amazon", "n11", "Pazarama") if s.lower() in pr.text.lower()]
-        print(f"  Sayfada geçen mağazalar: {found_stores}")
+    # #PL (satıcı listesi) içindeki ilk 2 satıcı öğesini bul
+    m_pl = re.search(r'<ul[^>]+id=["\']PL["\'][^>]*>(.*?)</ul>', page_html, flags=re.I | re.S)
+    if m_pl:
+        items = re.findall(r"<li[^>]*>.*?</li>", m_pl.group(1), flags=re.I | re.S)
+        print(f"requests ile #PL satıcı sayısı: {len(items)}")
+        for i, it in enumerate(items[:2], 1):
+            print(f"  Satıcı {i}: {clean_ws(it)[:550]}")
+    else:
+        print("requests ile #PL bulunamadı; Satıcıya Git etrafına bakılıyor...")
+        for m in list(re.finditer(r"Satıcıya Git", page_html, flags=re.I))[:2]:
+            snippet = page_html[max(0, m.start() - 350) : min(len(page_html), m.end() + 150)]
+            print(f"  Kesit: {clean_ws(snippet)}")
 
-        # Akakçe dışa yönlendirme (/c/ veya direct) linklerini kontrol et
-        out_links = re.findall(r'href=["\']([^"\']*(?:/c/\?|trendyol\.com|hepsiburada\.com|amazon\.com\.tr|n11\.com|pazarama\.com)[^"\']*)["\']', pr.text, flags=re.I)
-        unique_out = []
-        for ol in out_links:
-            ol = html.unescape(ol)
-            if ol not in unique_out:
-                unique_out.append(ol)
-        print(f"  Bulunan mağaza/çıkış linki sayısı: {len(unique_out)}")
+    # Tüm nofollow / dışa giden aday linkleri yakala
+    out_hrefs = re.findall(r'<a[^>]+rel=["\'][^"\']*nofollow[^"\']*["\'][^>]+href=["\']([^"\']+)["\']', page_html, flags=re.I)
+    out_hrefs += re.findall(r'<a[^>]+href=["\']([^"\']+)["\'][^>]+rel=["\'][^"\']*nofollow[^"\']*["\']', page_html, flags=re.I)
+    out_hrefs = list(dict.fromkeys(html.unescape(h) for h in out_hrefs))
+    print(f"\nrequests nofollow link sayısı: {len(out_hrefs)}")
+    for h in out_hrefs[:4]:
+        full = urljoin("https://www.akakce.com", h)
+        print(f"  Yönlendirme: {trace_redirect(full, prod_url)}")
 
-        for ol in unique_out[:4]:
-            full_ol = urljoin("https://www.akakce.com", ol)
-            try:
-                rr = requests.get(full_ol, headers={**HEADERS, "Referer": prod_url}, allow_redirects=False, timeout=10)
-                loc = rr.headers.get("Location", "")
-                print(f"    Link: {full_ol[:65]} -> HTTP {rr.status_code} | Hedef: {loc[:110]}")
-            except Exception as exc:
-                print(f"    Link hatası: {type(exc).__name__}")
+    # Eğer requests ile satıcı linki çıkmadıysa Chrome ile dene
+    if not out_hrefs:
+        chrome = shutil.which("google-chrome") or shutil.which("chromium")
+        if chrome:
+            print("\n--- 3. CHROME İLE SATICI LİSTESİ KONTROLÜ ---")
+            proc = subprocess.run(
+                [
+                    chrome, "--headless=new", "--no-sandbox", "--disable-gpu",
+                    "--disable-dev-shm-usage", f"--user-agent={UA}",
+                    "--virtual-time-budget=8000", "--dump-dom", prod_url,
+                ],
+                capture_output=True, text=True, timeout=30,
+            )
+            dom = proc.stdout or ""
+            m_pl2 = re.search(r'<ul[^>]+id=["\']PL["\'][^>]*>(.*?)</ul>', dom, flags=re.I | re.S)
+            if m_pl2:
+                items2 = re.findall(r"<li[^>]*>.*?</li>", m_pl2.group(1), flags=re.I | re.S)
+                print(f"Chrome ile #PL satıcı sayısı: {len(items2)}")
+                for i, it in enumerate(items2[:2], 1):
+                    print(f"  Satıcı {i}: {clean_ws(it)[:550]}")
 
 
 if __name__ == "__main__":
