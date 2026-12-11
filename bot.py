@@ -41,11 +41,17 @@ TL_PRICE_RE = re.compile(r"(\d{1,3}(?:\.\d{3})*(?:,\d{1,2})?|\d+(?:,\d{1,2})?)\s
 PLAIN_PRICE_RE = re.compile(r"^\s*(\d{1,3}(?:\.\d{3})*(?:,\d{1,2})?|\d+(?:,\d{1,2})?)\s*(?:TL|₺)?\s*$", re.I)
 VOID_TAGS = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
 
-# Fiyat bloğu içinde geçerse ürün fiyatı olmayan tutarları temizlemek için desenler
 NOISE_PRICE_PATTERNS = [
     re.compile(r"\d+\s*[x×]\s*\d[\d.,]*\s*(?:TL|₺)?", re.I),
-    re.compile(r"(?:kazanc\w*|tasarruf\w*|kupon\w*|hepsipara|kargo|puan|iade)\s*(?:gör|fırsatı|indirimi|tutarı)?\s*[:\-]?\s*\d[\d.,]*\s*(?:TL|₺)?", re.I),
-    re.compile(r"\d[\d.,]*\s*(?:TL|₺)\s*(?:kazan\w*|indirim|kupon|hepsipara|kargo|puan|üzeri|altı|iade|tasarruf|taksit)", re.I),
+    re.compile(
+        r"(?:kazanc\w*|tasarruf\w*|kupon\w*|hepsipara|kargo|puan|iade)\s*"
+        r"(?:gör|fırsatı|indirimi|tutarı)?\s*[:\-]?\s*\d[\d.,]*\s*(?:TL|₺)?",
+        re.I,
+    ),
+    re.compile(
+        r"\d[\d.,]*\s*(?:TL|₺)\s*(?:kazan\w*|indirim|kupon|hepsipara|kargo|puan|üzeri|altı|iade|tasarruf|taksit)",
+        re.I,
+    ),
 ]
 
 STORE_HASHTAGS = {
@@ -411,7 +417,6 @@ class ProductPriceParser(HTMLParser):
 
 
 def first_single_price(captured: dict, keys: list[str]):
-    """İlgili fiyat etiketindeki ilk temiz fiyatı döndürür (kazanç/taksit gürültüsü ayıklanmış)."""
     for k in keys:
         for txt in captured.get(k, []):
             prices = extract_tl_prices(txt, allow_plain=True)
@@ -421,8 +426,6 @@ def first_single_price(captured: dict, keys: list[str]):
 
 
 def extract_page_traps_and_premium(dom: str):
-    """Sayfanın ana fiyat bölgesindeki 'Kazancımı gör', taksit ve 'Premium ile X TL' değerlerini ayırır."""
-    # Ana ürün alanını yakala (fiyat bloğu etrafı)
     m_anchor = re.search(r'data-test-id=["\'](?:default-price|price-current-price|checkout-price)["\']', dom, flags=re.I)
     if m_anchor:
         region_html = dom[max(0, m_anchor.start() - 1200) : min(len(dom), m_anchor.end() + 6000)]
@@ -431,7 +434,6 @@ def extract_page_traps_and_premium(dom: str):
 
     region_txt = re.sub(r"\s*,\s*", ",", strip_tags(region_html))
 
-    # 1) "Kazancımı gör 360 TL" / "360 TL kazanç" tutarlarını yakala
     savings = set()
     for m in re.finditer(r"kazanc\w*\s*(?:gör)?\s*[:\-]?\s*(\d[\d.,]*)\s*(?:TL|₺)", region_txt, flags=re.I):
         v = parse_tr_number(m.group(1))
@@ -442,14 +444,12 @@ def extract_page_traps_and_premium(dom: str):
         if v:
             savings.add(v)
 
-    # 2) "3 x 600 TL" taksit tutarlarını yakala
     installments = set()
     for m in re.finditer(r"\d+\s*[x×]\s*(\d[\d.,]*)\s*(?:TL|₺)", region_txt, flags=re.I):
         v = parse_tr_number(m.group(1))
         if v:
             installments.add(v)
 
-    # 3) "Premium ile 1.439,99 TL" fiyatını yakala
     premium_price = None
     m_prem = re.search(
         r"Premium\s+ile\s+(\d{1,3}(?:\.\d{3})*(?:,\d{1,2})?|\d+(?:,\d{1,2})?)\s*(?:TL|₺)",
@@ -463,11 +463,9 @@ def extract_page_traps_and_premium(dom: str):
 
 
 def validate_price_pair(cur: float, orig: float, ld_price, savings: set[float], installments: set[float]) -> bool:
-    """Kazanç tutarı, taksit veya saçma indirim oranı gibi tüm yanlış okuma ihtimallerini eler."""
     if not cur or not orig or orig <= cur or cur < 25:
         return False
 
-    # JSON-LD ürün fiyatı biliniyorsa en az bir fiyat onunla uyuşmalı
     if ld_price:
         near_cur = abs(cur - ld_price) <= max(2.0, ld_price * 0.03)
         near_orig = abs(orig - ld_price) <= max(2.0, ld_price * 0.03)
@@ -476,15 +474,12 @@ def validate_price_pair(cur: float, orig: float, ld_price, savings: set[float], 
         if cur < ld_price * 0.35:
             return False
 
-    # KRİTİK KORUMA: Seçilen güncel fiyat, "Kazancımı gör X TL" tutarıyla aynıysa
-    # ve (eski - yeni) farkı o tutara eşit DEĞİLSE kazancı fiyat sanmışızdır -> REDDET!
     diff = orig - cur
     for s_val in savings:
         if abs(cur - s_val) <= max(2.0, s_val * 0.02) and abs(diff - s_val) > max(3.0, s_val * 0.03):
             print(f"    [GÜVENLİK] {cur} TL kazanç tutarı ({s_val} TL) ile çakıştı, reddedildi.")
             return False
 
-    # Taksit tutarını (ör: 3 x 600 TL -> 600 TL) fiyat sanma koruması
     for inst_val in installments:
         if abs(cur - inst_val) <= 1.0 and (ld_price is None or abs(cur - ld_price) > 2.0):
             print(f"    [GÜVENLİK] {cur} TL taksit tutarı ({inst_val} TL) ile çakıştı, reddedildi.")
@@ -512,22 +507,18 @@ def extract_hepsiburada_prices(dom: str, ld_price):
         dom_orig = dom_del
 
     candidates = []
-    # 1) Sepette indirim (en güçlü indirim sinyali)
     if dom_checkout and dom_orig and dom_orig > dom_checkout:
         candidates.append((dom_checkout, dom_orig, "sepette-indirim"))
     if dom_checkout and ld_price and ld_price > dom_checkout:
         candidates.append((dom_checkout, ld_price, "sepette-indirim-jsonld"))
 
-    # 2) Doğrudan liste fiyatı indirimi
     if dom_cur and dom_orig and dom_orig > dom_cur:
         candidates.append((dom_cur, dom_orig, "liste-indirimi"))
     if ld_price and dom_orig and dom_orig > ld_price:
         candidates.append((ld_price, dom_orig, "jsonld+eski-fiyat"))
 
-    # 3) Hepsiburada Premium indirimi (ör: 1.799,99 TL -> Premium ile 1.439,99 TL)
     base_price = dom_cur or ld_price
     if premium_price and base_price and base_price > premium_price:
-        # Eğer sayfada "Kazancımı gör X TL" varsa farkın onunla uyuşması ekstra güven verir
         candidates.append((premium_price, base_price, "premium-indirim"))
 
     for cur, orig, src in candidates:
@@ -823,6 +814,56 @@ def build_gradient_bg(W: int, H: int) -> Image.Image:
     return small.resize((W, H), Image.Resampling.BICUBIC)
 
 
+def apply_watermark(bg: Image.Image, box: tuple[int, int, int, int], font_path: str) -> Image.Image:
+    """Ürün fotoğrafı kutusunun ortasına çapraz ve yarı saydam filigran ekler.
+    Depoda 'logo.png' dosyası varsa onu, yoksa 'kup10 indirim' yazısını kullanır."""
+    x1, y1, x2, y2 = box
+    bw, bh = x2 - x1, y2 - y1
+    box_layer = Image.new("RGBA", (bw, bh), (0, 0, 0, 0))
+
+    logo_file = Path("logo.png")
+    if logo_file.exists():
+        try:
+            logo = Image.open(logo_file).convert("RGBA")
+            logo.thumbnail((int(bw * 0.72), int(bh * 0.45)), Image.Resampling.LANCZOS)
+            r, g, b, a = logo.split()
+            a = a.point(lambda v: int(v * 0.30))
+            logo = Image.merge("RGBA", (r, g, b, a))
+            rotated = logo.rotate(28, expand=True, resample=Image.Resampling.BICUBIC)
+            temp = Image.new("RGBA", (bw * 2, bh * 2), (0, 0, 0, 0))
+            temp.alpha_composite(
+                rotated,
+                ((temp.width - rotated.width) // 2, (temp.height - rotated.height) // 2),
+            )
+            cx, cy = temp.width // 2, temp.height // 2
+            cropped = temp.crop((cx - bw // 2, cy - bh // 2, cx - bw // 2 + bw, cy - bh // 2 + bh))
+            box_layer.alpha_composite(cropped, (0, 0))
+            out = bg.convert("RGBA")
+            out.alpha_composite(box_layer, (x1, y1))
+            return out.convert("RGB")
+        except Exception as exc:
+            print(f"[UYARI] logo.png okunamadı, metin filigrana geçiliyor: {type(exc).__name__}")
+
+    txt_canvas = Image.new("RGBA", (bw * 2, bh * 2), (0, 0, 0, 0))
+    tdraw = ImageDraw.Draw(txt_canvas)
+    wm_font = load_font(font_path, 66)
+    tdraw.text(
+        (bw, bh),
+        "kup10 indirim",
+        fill=(140, 140, 145, 92),
+        font=wm_font,
+        anchor="mm",
+    )
+    rotated = txt_canvas.rotate(28, resample=Image.Resampling.BICUBIC)
+    cx, cy = rotated.width // 2, rotated.height // 2
+    cropped = rotated.crop((cx - bw // 2, cy - bh // 2, cx - bw // 2 + bw, cy - bh // 2 + bh))
+    box_layer.alpha_composite(cropped, (0, 0))
+
+    out = bg.convert("RGBA")
+    out.alpha_composite(box_layer, (x1, y1))
+    return out.convert("RGB")
+
+
 def create_media(product: dict):
     W, H = 1080, 1920
     bg = build_gradient_bg(W, H)
@@ -865,6 +906,10 @@ def create_media(product: dict):
     px_img = (W - cover.width) // 2
     py_img = box_y1 + ((box_y2 - box_y1) - cover.height) // 2
     bg.paste(cover, (px_img, py_img))
+
+    # Ürün fotoğrafının üzerine çapraz yarı saydam filigran bas
+    bg = apply_watermark(bg, (box_x1, box_y1, box_x2, box_y2), bold_path)
+    draw = ImageDraw.Draw(bg)
 
     title_lines = textwrap.wrap(product["title"], width=31)[:2]
     if len(title_lines) == 1:
