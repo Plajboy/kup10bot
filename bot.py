@@ -7,6 +7,7 @@ import re
 import shutil
 import subprocess
 import textwrap
+from html.parser import HTMLParser
 from io import BytesIO
 from pathlib import Path
 from urllib.parse import quote_plus, urljoin, urlparse
@@ -35,30 +36,34 @@ USER_AGENT = (
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 )
 
+PRODUCT_URL_RE = re.compile(r"^https://www\.hepsiburada\.com/[^?#]+-(?:p|pm)-[a-z0-9]+$", re.I)
+TL_PRICE_RE = re.compile(r"(\d{1,3}(?:\.\d{3})*(?:,\d{1,2})?|\d+(?:,\d{1,2})?)\s*(?:TL|₺)", re.I)
+VOID_TAGS = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
+
 DEAL_PAGES = [
     ("Hepsiburada Süper Fiyatlar", "https://www.hepsiburada.com/super-fiyat-super-teklif"),
     ("Hepsiburada Günün Fırsatı", "https://www.hepsiburada.com/gunun-firsati-teklifi"),
 ]
 
 SEARCH_TOPICS = [
-    "bluetooth kulaklık",
-    "airfryer",
-    "powerbank",
-    "kahve makinesi",
-    "akıllı saat",
-    "termos",
-    "robot süpürge",
-    "dikey süpürge",
-    "oyuncu kulaklık",
-    "tost makinesi",
-    "blender seti",
-    "güneş kremi",
-    "sırt çantası",
     "spor ayakkabı",
+    "sırt çantası",
+    "güneş kremi",
     "parfüm",
+    "termos",
+    "bluetooth kulaklık",
+    "kahve makinesi",
+    "blender seti",
     "tava seti",
-    "kamp sandalyesi",
     "saç kurutma makinesi",
+    "powerbank",
+    "akıllı saat",
+    "dikey süpürge",
+    "airfryer",
+    "oyuncu kulaklık",
+    "kamp sandalyesi",
+    "nevresim takımı",
+    "cilt bakım serumu",
 ]
 
 
@@ -95,7 +100,7 @@ def find_chrome() -> str:
     raise RuntimeError("Sistemde Chrome/Chromium bulunamadı.")
 
 
-def fetch_dom_with_chrome(url: str, timeout: int = 30) -> str:
+def fetch_dom_with_chrome(url: str, timeout: int = 45) -> str:
     chrome = find_chrome()
     proc = subprocess.run(
         [
@@ -107,7 +112,7 @@ def fetch_dom_with_chrome(url: str, timeout: int = 30) -> str:
             "--disable-blink-features=AutomationControlled",
             "--lang=tr-TR",
             f"--user-agent={USER_AGENT}",
-            "--virtual-time-budget=9000",
+            "--virtual-time-budget=7000",
             "--dump-dom",
             url,
         ],
@@ -148,6 +153,17 @@ def parse_tr_number(val):
         return None
 
 
+def extract_tl_prices(text: str) -> list[float]:
+    clean = re.sub(r"\s+", " ", html.unescape(text or ""))
+    clean = re.sub(r"\s*,\s*", ",", clean)
+    prices = []
+    for m in TL_PRICE_RE.finditer(clean):
+        val = parse_tr_number(m.group(1))
+        if val and val >= 10:
+            prices.append(val)
+    return prices
+
+
 def format_tr_price(price: float) -> str:
     if abs(price - round(price)) < 0.01:
         formatted = f"{int(round(price)):,}".replace(",", ".")
@@ -163,10 +179,6 @@ def clean_url(url: str) -> str:
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         return ""
     return f"https://{parsed.netloc}{parsed.path}".rstrip("/")
-
-
-def strip_tags(s: str) -> str:
-    return re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", s or ""))).strip()
 
 
 def extract_json_block(text: str):
@@ -220,88 +232,221 @@ def extract_meta_content(dom: str, prop: str) -> str:
     return ""
 
 
+class ListingCardParser(HTMLParser):
+    """Yalnızca gerçek ürün kartlarını (<li> ve ürün <a> bloklarını) ayırır; sayfa afişlerini dışarıda bırakır."""
+
+    def __init__(self):
+        super().__init__()
+        self.li_stack = []
+        self.a_stack = []
+        self.li_cards = []
+        self.a_cards = []
+
+    def handle_starttag(self, tag, attrs):
+        t = tag.lower()
+        if t in VOID_TAGS:
+            return
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+        if t == "li":
+            self.li_stack.append({"urls": set(), "text": []})
+        elif t == "a":
+            href = attr_map.get("href", "")
+            prod_url = ""
+            if href and "adservice.hepsiburada.com" not in href and "redirect" not in href.lower():
+                full = clean_url(urljoin("https://www.hepsiburada.com", href))
+                if full and PRODUCT_URL_RE.match(full):
+                    prod_url = full
+                    if self.li_stack:
+                        self.li_stack[-1]["urls"].add(full)
+            self.a_stack.append({"url": prod_url, "text": []})
+
+    def handle_data(self, data):
+        if not data or not data.strip():
+            return
+        if self.li_stack:
+            self.li_stack[-1]["text"].append(data)
+        if self.a_stack and self.a_stack[-1]["url"]:
+            self.a_stack[-1]["text"].append(data)
+
+    def handle_endtag(self, tag):
+        t = tag.lower()
+        if t == "li" and self.li_stack:
+            item = self.li_stack.pop()
+            if len(item["urls"]) == 1:
+                self.li_cards.append((next(iter(item["urls"])), " ".join(item["text"])))
+        elif t == "a" and self.a_stack:
+            item = self.a_stack.pop()
+            if item["url"]:
+                self.a_cards.append((item["url"], " ".join(item["text"])))
+
+
+def score_card_discount(card_text: str) -> int:
+    """Kartın kendi metninde gerçek >=%10 indirim sinyali varsa puan döndürür."""
+    txt = re.sub(r"\s+", " ", card_text or "").strip()
+    prices = extract_tl_prices(txt)
+    if not prices:
+        return -1  # Fiyatı olmayan afiş/menü linki
+
+    best_pct = 0
+    for p_str in re.findall(r"%\s*(\d{1,2})", txt):
+        p = int(p_str)
+        if MIN_DISCOUNT_PCT <= p <= MAX_DISCOUNT_PCT and p > best_pct:
+            best_pct = p
+
+    # Kartta birden fazla fiyat varsa (eski + yeni veya liste + sepette) oran hesapla
+    unique_prices = sorted(set(prices))
+    if len(unique_prices) >= 2:
+        low_p, high_p = unique_prices[0], unique_prices[-1]
+        if high_p > low_p:
+            calc_pct = round(((high_p - low_p) / high_p) * 100)
+            if MIN_DISCOUNT_PCT <= calc_pct <= MAX_DISCOUNT_PCT and calc_pct > best_pct:
+                best_pct = calc_pct
+
+    if best_pct >= MIN_DISCOUNT_PCT:
+        return best_pct
+    if "sepette" in txt.lower():
+        return 5
+    return 0
+
+
 def extract_hepsiburada_discounted_urls(listing_dom: str, history_set: set[str]) -> list[str]:
-    """Liste/arama sayfasındaki kartları tarar ve indirim sinyali taşıyan tekil ürünleri öne alır."""
-    product_re = re.compile(r"^https://www\.hepsiburada\.com/[^?#]+-(?:p|pm)-[a-z0-9]+$", re.I)
+    parser = ListingCardParser()
+    parser.feed(listing_dom)
+
+    # Önce tam ürün kartı (<li>) bloklarını, yetersizse ürün <a> bloklarını kullan
+    cards = parser.li_cards if len(parser.li_cards) >= 5 else (parser.li_cards + parser.a_cards)
     scored = {}
-
-    for m in re.finditer(r'href=["\']([^"\']+)["\']', listing_dom, flags=re.I):
-        raw_href = m.group(1)
-        if "adservice.hepsiburada.com" in raw_href or "redirect" in raw_href.lower():
+    for url, txt in cards:
+        if url in history_set:
             continue
-        full = clean_url(urljoin("https://www.hepsiburada.com", raw_href))
-        if not full or full in history_set or not product_re.match(full):
+        sc = score_card_discount(txt)
+        if sc < 0:
             continue
+        if sc > scored.get(url, -1):
+            scored[url] = sc
 
-        # Kartın etrafındaki HTML parçasına bakıp indirim işareti ara
-        snippet = listing_dom[max(0, m.start() - 300) : min(len(listing_dom), m.end() + 3000)]
-        score = 0
+    strong = [u for u, sc in scored.items() if sc >= MIN_DISCOUNT_PCT]
+    medium = [u for u, sc in scored.items() if 0 < sc < MIN_DISCOUNT_PCT]
+    others = [u for u, sc in scored.items() if sc == 0]
 
-        if "prev-price" in snippet or "price-prev-price" in snippet or "checkout-price" in snippet:
-            score += 5
-        if "Sepette" in snippet or "sepette" in snippet:
-            score += 4
+    # Yüksek indirimli kartları üstte tut, ama çeşitlilik için en iyiler arasında hafif karıştır
+    strong.sort(key=lambda u: scored[u], reverse=True)
+    top_slice = strong[:12]
+    rest_strong = strong[12:]
+    random.shuffle(top_slice)
+    random.shuffle(medium)
+    random.shuffle(others)
 
-        pcts = [int(p) for p in re.findall(r"%\s*(\d{2})", snippet)]
-        valid_pcts = [p for p in pcts if MIN_DISCOUNT_PCT <= p <= MAX_DISCOUNT_PCT]
-        if valid_pcts:
-            score += 6 + min(max(valid_pcts), 50) // 10
-
-        prev_score = scored.get(full, -1)
-        if score > prev_score:
-            scored[full] = score
-
-    # Önce indirim sinyali yüksek olanları al, kendi içinde biraz karıştır ki hep aynı ürün gelmesin
-    hot = [u for u, sc in scored.items() if sc >= 5]
-    normal = [u for u, sc in scored.items() if sc < 5]
-    random.shuffle(hot)
-    random.shuffle(normal)
-    print(f"  Toplam tekil ürün: {len(scored)} | Kartında indirim sinyali olan: {len(hot)}")
-    return hot + normal
+    print(f"  Fiyatlı ürün kartı: {len(scored)} | Kartında >=%{MIN_DISCOUNT_PCT} indirim görünen: {len(strong)}")
+    return top_slice + rest_strong + medium + others[:3]
 
 
-def find_price_by_testid(dom: str, test_ids: list[str]):
-    for tid in test_ids:
-        for m in re.finditer(rf'data-test-id=["\']{re.escape(tid)}["\'][^>]*>', dom, flags=re.I):
-            snippet = dom[m.end() : m.end() + 320]
-            next_tid = re.search(r"data-test-id=", snippet, flags=re.I)
-            if next_tid:
-                snippet = snippet[: next_tid.start()]
-            txt = re.sub(r"\s*,\s*", ",", strip_tags(snippet))
-            m_tl = re.search(r"(\d{1,3}(?:\.\d{3})*(?:,\d{1,2})?|\d+(?:,\d{1,2})?)\s*(?:TL|₺)", txt, flags=re.I)
-            if m_tl:
-                val = parse_tr_number(m_tl.group(1))
-                if val:
-                    return val
-    return None
+class ProductPriceParser(HTMLParser):
+    """Ürün detay sayfasındaki iç içe geçmiş data-test-id fiyat etiketlerini eksiksiz okur."""
+
+    TARGET_TIDS = {
+        "checkout-price",
+        "price-current-price",
+        "default-price",
+        "final-price",
+        "prev-price",
+        "price-prev-price",
+        "original-price",
+    }
+
+    def __init__(self):
+        super().__init__()
+        self.active = []
+        self.captured = {}
+
+    def handle_starttag(self, tag, attrs):
+        t = tag.lower()
+        if t in VOID_TAGS:
+            return
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+        tid = attr_map.get("data-test-id", "").strip().lower()
+        elem_id = attr_map.get("id", "").strip()
+
+        key = None
+        if tid in self.TARGET_TIDS:
+            key = tid
+        elif elem_id == "originalPrice":
+            key = "id:originalPrice"
+        elif t == "del":
+            key = "tag:del"
+
+        if key:
+            self.active.append({"key": key, "tag": t, "depth": 1, "parts": []})
+        else:
+            for item in self.active:
+                if item["tag"] == t:
+                    item["depth"] += 1
+
+    def handle_data(self, data):
+        if not data or not self.active:
+            return
+        for item in self.active:
+            if len(item["parts"]) < 40:
+                item["parts"].append(data)
+
+    def handle_endtag(self, tag):
+        t = tag.lower()
+        if not self.active:
+            return
+        for idx in range(len(self.active) - 1, -1, -1):
+            item = self.active[idx]
+            if item["tag"] == t:
+                item["depth"] -= 1
+                if item["depth"] <= 0:
+                    finished = self.active.pop(idx)
+                    txt = re.sub(r"\s+", " ", " ".join(finished["parts"])).strip()
+                    if txt:
+                        self.captured.setdefault(finished["key"], []).append(txt)
+
+
+def first_valid_prices(captured: dict, keys: list[str]) -> list[float]:
+    for k in keys:
+        for txt in captured.get(k, []):
+            prices = extract_tl_prices(txt)
+            if prices:
+                return prices
+    return []
 
 
 def extract_hepsiburada_prices(dom: str, ld_price):
-    """Hem normal liste indirimi hem de 'sepette indirim' fiyatlarını ürün sayfasından doğrular."""
-    dom_checkout = find_price_by_testid(dom, ["checkout-price"])
-    dom_cur = find_price_by_testid(dom, ["default-price", "price-current-price", "final-price"])
-    dom_orig = find_price_by_testid(dom, ["prev-price", "price-prev-price", "original-price"])
+    """Hem liste fiyatı indirimini hem de sepette indirimi ürün sayfasından doğrular."""
+    parser = ProductPriceParser()
+    parser.feed(dom)
+    cap = parser.captured
 
-    if dom_checkout and dom_orig and dom_orig > dom_checkout:
-        if ld_price is None or abs(dom_orig - ld_price) <= max(2.0, ld_price * 0.03):
-            return dom_checkout, dom_orig, "sepette-indirim"
+    checkout_list = first_valid_prices(cap, ["checkout-price"])
+    cur_list = first_valid_prices(cap, ["price-current-price", "final-price", "default-price"])
+    orig_list = first_valid_prices(cap, ["prev-price", "price-prev-price", "original-price", "id:originalPrice"])
+    del_list = first_valid_prices(cap, ["tag:del"])
+
+    dom_checkout = min(checkout_list) if checkout_list else None
+    dom_cur = min(cur_list) if cur_list else None
+    dom_orig = max(orig_list) if orig_list else (max(del_list) if del_list else None)
+
+    def near_ld(val: float) -> bool:
+        return ld_price is None or abs(val - ld_price) <= max(2.0, ld_price * 0.03)
+
+    # 1) Sepette indirim (checkout-price < eski fiyat veya JSON-LD fiyat)
+    if dom_checkout and dom_orig and dom_orig > dom_checkout and (near_ld(dom_orig) or near_ld(dom_checkout)):
+        return dom_checkout, dom_orig, "sepette-indirim"
 
     if dom_checkout and ld_price and ld_price > dom_checkout:
         return dom_checkout, ld_price, "sepette-indirim-jsonld"
 
-    if dom_cur and dom_orig and dom_orig > dom_cur:
-        if (
-            ld_price is None
-            or abs(dom_cur - ld_price) <= max(2.0, ld_price * 0.03)
-            or abs(dom_orig - ld_price) <= max(2.0, ld_price * 0.03)
-        ):
-            return dom_cur, dom_orig, "liste-indirimi"
+    # 2) Doğrudan liste fiyatı indirimi
+    if dom_cur and dom_orig and dom_orig > dom_cur and (near_ld(dom_cur) or near_ld(dom_orig)):
+        return dom_cur, dom_orig, "liste-indirimi"
 
-    m_orig_id = re.search(r'id=["\']originalPrice["\'][^>]*>(.*?)</', dom, flags=re.I | re.S)
-    if m_orig_id and ld_price:
-        orig = parse_tr_number(strip_tags(m_orig_id.group(1)))
-        if orig and orig > ld_price:
-            return ld_price, orig, "originalPrice+jsonld"
+    # 3) default-price bloğunun içinde hem eski hem yeni fiyat birlikte geçiyorsa
+    if len(cur_list) >= 2:
+        low_p, high_p = min(cur_list), max(cur_list)
+        if high_p > low_p and (near_ld(low_p) or near_ld(high_p)):
+            return low_p, high_p, "default-price-çift"
 
     return None, None, "bulunamadı"
 
@@ -345,7 +490,7 @@ def download_and_validate_image(image_url: str, referer: str):
 def inspect_hepsiburada_product(url: str):
     print(f"  [ÜRÜN KONTROL] {url}")
     try:
-        dom = fetch_dom_with_chrome(url, timeout=30)
+        dom = fetch_dom_with_chrome(url, timeout=45)
     except Exception as exc:
         print(f"    [ELENDİ] Sayfa açılamadı: {type(exc).__name__}")
         return None
@@ -432,9 +577,10 @@ def get_single_product(history: list[str]):
     verified = []
     checked_urls = set()
 
-    # Önce fırsat sayfalarından birini, ardından 3 rastgele kategoriyi tara
-    sources = [random.choice(DEAL_PAGES)]
-    for topic in random.sample(SEARCH_TOPICS, k=3):
+    # Önce fırsat sayfaları, ardından 4 farklı kategori araması
+    sources = list(DEAL_PAGES)
+    random.shuffle(sources)
+    for topic in random.sample(SEARCH_TOPICS, k=4):
         sources.append(
             (
                 f"Hepsiburada Arama: '{topic}'",
@@ -445,7 +591,7 @@ def get_single_product(history: list[str]):
     for label, list_url in sources:
         print(f"\n=== {label} ===")
         try:
-            dom = fetch_dom_with_chrome(list_url, timeout=30)
+            dom = fetch_dom_with_chrome(list_url, timeout=45)
         except Exception as exc:
             print(f"  [HATA] Liste sayfası açılamadı: {type(exc).__name__}")
             continue
@@ -665,7 +811,10 @@ def main():
     chosen = enrich_product_text(chosen)
     story_path, reel_path = create_media(chosen)
     print(f"\n[MEDYA OK] {story_path} ve {reel_path} oluşturuldu.")
-    print(f"[SEÇİLEN] {chosen['store']} | {chosen['title']} | {chosen['old_price']} -> {chosen['price']} (%{chosen['discount_pct']})")
+    print(
+        f"[SEÇİLEN] {chosen['store']} | {chosen['title']} | "
+        f"{chosen['old_price']} -> {chosen['price']} (%{chosen['discount_pct']})"
+    )
     print(f"[URL]     {chosen['url']}")
 
     if TEST_MODE:
