@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import textwrap
 from io import BytesIO
+from pathlib import Path
 from urllib.parse import quote_plus, urljoin, urlparse
 
 import imageio_ffmpeg
@@ -19,10 +20,10 @@ import publisher
 
 # ==============================================================================
 # TEST MODU:
-# True  -> Instagram'da paylaşım YAPMAZ (güvenli kontrol modu).
-# False -> Tıklanabilir linkli Hikaye + Reels canlı yayınlar.
+# False -> Canlı yayın yapar (Tıklanabilir linkli Hikaye + Reels).
+# True  -> Paylaşım yapmaz, sadece konsolda test çıktısı gösterir.
 # ==============================================================================
-TEST_MODE = True
+TEST_MODE = False
 
 HISTORY_FILE = "history.json"
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
@@ -33,6 +34,11 @@ USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 )
+
+DEAL_PAGES = [
+    ("Hepsiburada Süper Fiyatlar", "https://www.hepsiburada.com/super-fiyat-super-teklif"),
+    ("Hepsiburada Günün Fırsatı", "https://www.hepsiburada.com/gunun-firsati-teklifi"),
+]
 
 SEARCH_TOPICS = [
     "bluetooth kulaklık",
@@ -49,6 +55,10 @@ SEARCH_TOPICS = [
     "güneş kremi",
     "sırt çantası",
     "spor ayakkabı",
+    "parfüm",
+    "tava seti",
+    "kamp sandalyesi",
+    "saç kurutma makinesi",
 ]
 
 
@@ -210,21 +220,44 @@ def extract_meta_content(dom: str, prop: str) -> str:
     return ""
 
 
-def extract_hepsiburada_urls(search_dom: str, history_set: set[str]) -> list[str]:
-    hrefs = re.findall(r'href=["\']([^"\']+)["\']', search_dom, flags=re.I)
+def extract_hepsiburada_discounted_urls(listing_dom: str, history_set: set[str]) -> list[str]:
+    """Liste/arama sayfasındaki kartları tarar ve indirim sinyali taşıyan tekil ürünleri öne alır."""
     product_re = re.compile(r"^https://www\.hepsiburada\.com/[^?#]+-(?:p|pm)-[a-z0-9]+$", re.I)
-    urls = []
-    seen = set()
-    for h in hrefs:
-        if "adservice.hepsiburada.com" in h or "redirect" in h.lower():
+    scored = {}
+
+    for m in re.finditer(r'href=["\']([^"\']+)["\']', listing_dom, flags=re.I):
+        raw_href = m.group(1)
+        if "adservice.hepsiburada.com" in raw_href or "redirect" in raw_href.lower():
             continue
-        full = clean_url(urljoin("https://www.hepsiburada.com", h))
-        if not full or full in seen or full in history_set:
+        full = clean_url(urljoin("https://www.hepsiburada.com", raw_href))
+        if not full or full in history_set or not product_re.match(full):
             continue
-        if product_re.match(full):
-            seen.add(full)
-            urls.append(full)
-    return urls
+
+        # Kartın etrafındaki HTML parçasına bakıp indirim işareti ara
+        snippet = listing_dom[max(0, m.start() - 300) : min(len(listing_dom), m.end() + 3000)]
+        score = 0
+
+        if "prev-price" in snippet or "price-prev-price" in snippet or "checkout-price" in snippet:
+            score += 5
+        if "Sepette" in snippet or "sepette" in snippet:
+            score += 4
+
+        pcts = [int(p) for p in re.findall(r"%\s*(\d{2})", snippet)]
+        valid_pcts = [p for p in pcts if MIN_DISCOUNT_PCT <= p <= MAX_DISCOUNT_PCT]
+        if valid_pcts:
+            score += 6 + min(max(valid_pcts), 50) // 10
+
+        prev_score = scored.get(full, -1)
+        if score > prev_score:
+            scored[full] = score
+
+    # Önce indirim sinyali yüksek olanları al, kendi içinde biraz karıştır ki hep aynı ürün gelmesin
+    hot = [u for u, sc in scored.items() if sc >= 5]
+    normal = [u for u, sc in scored.items() if sc < 5]
+    random.shuffle(hot)
+    random.shuffle(normal)
+    print(f"  Toplam tekil ürün: {len(scored)} | Kartında indirim sinyali olan: {len(hot)}")
+    return hot + normal
 
 
 def find_price_by_testid(dom: str, test_ids: list[str]):
@@ -244,7 +277,7 @@ def find_price_by_testid(dom: str, test_ids: list[str]):
 
 
 def extract_hepsiburada_prices(dom: str, ld_price):
-    """Hem normal liste indirimi hem de 'sepette indirim' fiyatlarını sayfadan doğrular."""
+    """Hem normal liste indirimi hem de 'sepette indirim' fiyatlarını ürün sayfasından doğrular."""
     dom_checkout = find_price_by_testid(dom, ["checkout-price"])
     dom_cur = find_price_by_testid(dom, ["default-price", "price-current-price", "final-price"])
     dom_orig = find_price_by_testid(dom, ["prev-price", "price-prev-price", "original-price"])
@@ -277,7 +310,10 @@ def download_and_validate_image(image_url: str, referer: str):
     if not image_url or not image_url.startswith("https://"):
         return None
     host = (urlparse(image_url).hostname or "").lower()
-    if not any(host == d or host.endswith("." + d) for d in ("productimages.hepsiburada.net", "hepsiburada.net", "hepsiburada.com")):
+    if not any(
+        host == d or host.endswith("." + d)
+        for d in ("productimages.hepsiburada.net", "hepsiburada.net", "hepsiburada.com")
+    ):
         return None
 
     candidates = []
@@ -393,33 +429,42 @@ def inspect_hepsiburada_product(url: str):
 
 def get_single_product(history: list[str]):
     history_set = {clean_url(u) for u in history}
-    topics = random.sample(SEARCH_TOPICS, k=2)
     verified = []
+    checked_urls = set()
 
-    for topic in topics:
-        search_url = f"https://www.hepsiburada.com/ara?q={quote_plus(topic)}&siralama=coksatan"
-        print(f"\n=== Hepsiburada Araması: '{topic}' ===")
+    # Önce fırsat sayfalarından birini, ardından 3 rastgele kategoriyi tara
+    sources = [random.choice(DEAL_PAGES)]
+    for topic in random.sample(SEARCH_TOPICS, k=3):
+        sources.append(
+            (
+                f"Hepsiburada Arama: '{topic}'",
+                f"https://www.hepsiburada.com/ara?q={quote_plus(topic)}",
+            )
+        )
+
+    for label, list_url in sources:
+        print(f"\n=== {label} ===")
         try:
-            dom = fetch_dom_with_chrome(search_url, timeout=30)
+            dom = fetch_dom_with_chrome(list_url, timeout=30)
         except Exception as exc:
-            print(f"  [HATA] Arama sayfası açılamadı: {type(exc).__name__}")
+            print(f"  [HATA] Liste sayfası açılamadı: {type(exc).__name__}")
             continue
 
-        urls = extract_hepsiburada_urls(dom, history_set)
-        print(f"  Bulunan tekil ürün linki: {len(urls)}")
-        random.shuffle(urls)
-
-        for u in urls[:6]:
+        urls = extract_hepsiburada_discounted_urls(dom, history_set)
+        for u in urls[:5]:
+            if u in checked_urls:
+                continue
+            checked_urls.add(u)
             item = inspect_hepsiburada_product(u)
             if item:
                 verified.append(item)
                 if len(verified) >= 2:
                     break
-        if verified:
+        if len(verified) >= 2:
             break
 
     if not verified:
-        print("\n[SONUÇ] Doğrulanmış indirimli tekil ürün bulunamadı; paylaşım yapılmadı.")
+        print("\n[SONUÇ] Doğrulanmış en az %10 indirimli tekil ürün bulunamadı; paylaşım atlandı.")
         return None
 
     verified.sort(key=lambda x: x["discount_pct"], reverse=True)
@@ -533,7 +578,7 @@ def create_media(product: dict):
     draw.rounded_rectangle([200, 1255, W - 200, 1322], radius=32, fill=(253, 237, 232))
     draw.text((W // 2, 1288), product["badge"].upper(), fill=(216, 67, 21), font=fpill, anchor="mm")
 
-    # Tıklanabilir StoryLink etiketi (x=0.5, y=0.76) bu siyah butonun tam ortasına gelir.
+    # Tıklanabilir StoryLink etiketi (x=0.5, y=0.76) bu siyah butonun tam ortasına oturur.
     draw.rounded_rectangle([300, 1410, W - 300, 1515], radius=52, fill=(32, 24, 24))
     draw.text((W // 2, 1462), "ÜRÜNÜ İNCELE", fill=(255, 255, 255), font=fbtn, anchor="mm")
     draw.text((W // 2, 1820), "#tanıtım", fill=(255, 255, 255), font=ftag, anchor="mm")
@@ -571,14 +616,21 @@ def publish_story_and_reel(story_path: str, reel_path: str, chosen: dict) -> boo
     from instagrapi import Client
     from instagrapi.types import StoryLink
 
-    cl = Client()
-    cl.login_by_sessionid(sid)
-    cl.photo_upload_to_story(
-        story_path,
-        links=[StoryLink(webUri=chosen["url"], x=0.5, y=0.76, width=0.45, height=0.07)],
-    )
-    print("[YAYIN OK] Tıklanabilir linkli Hikaye yayınlandı.")
+    print("[YAYIN] 1/2 Tıklanabilir linkli Hikaye yükleniyor...")
+    try:
+        cl = Client()
+        cl.login_by_sessionid(sid)
+        cl.photo_upload_to_story(
+            Path(story_path),
+            links=[StoryLink(webUri=chosen["url"], x=0.5, y=0.76, width=0.45, height=0.07)],
+        )
+        print("[YAYIN OK] Tıklanabilir linkli Hikaye yayınlandı!")
+    except Exception as exc:
+        print(f"[HATA] Hikaye paylaşımı başarısız ({type(exc).__name__}: {exc})")
+        print("[BİLGİ] IG_SESSIONID süresi dolmuş veya Instagram doğrulama istemiş olabilir. Reels paylaşılmadı.")
+        return False
 
+    print("[YAYIN] 2/2 Reels yükleniyor...")
     _, reel_url = publisher.upload_assets(story_path, reel_path)
     token = os.environ["IG_ACCESS_TOKEN"].strip()
     ig_id = os.environ["IG_USER_ID"].strip()
@@ -599,76 +651,31 @@ def publish_story_and_reel(story_path: str, reel_path: str, chosen: dict) -> boo
     )
     publisher.poll_container(reel["id"], token)
     reel_result = publisher.publish_container(reel["id"], ig_id, token)
-    print("[YAYIN OK] Reels yayınlandı.")
+    print("[YAYIN OK] Reels yayınlandı!")
     return bool(reel_result.get("id"))
-
-
-def probe_akakce_chrome():
-    """Sadece TEST_MODE açıkken Akakçe satıcı linklerinin Chrome'da açılıp açılmadığını kontrol eder."""
-    print("\n--- EK KONTROL: AKAKÇE CHROME SATICI LİNKLERİ (5 MAĞAZA İÇİN) ---")
-    try:
-        r = requests.get(
-            "https://www.akakce.com/fiyati-dusen-urunler/",
-            headers={"User-Agent": USER_AGENT, "Accept-Language": "tr-TR,tr;q=0.9"},
-            timeout=15,
-        )
-        m = re.search(r'href=["\']([^"\']+fiyati,\d+\.html)["\']', r.text, flags=re.I)
-        if not m:
-            print("  Ürün linki bulunamadı.")
-            return
-        prod_url = urljoin("https://www.akakce.com", m.group(1))
-        dom = fetch_dom_with_chrome(prod_url, timeout=30)
-        m_pl = re.search(r'<ul[^>]+id=["\']PL["\'][^>]*>(.*?)</ul>', dom, flags=re.I | re.S)
-        if not m_pl:
-            print("  Chrome DOM içinde #PL bulunamadı.")
-            return
-        pl_html = m_pl.group(1)
-        items = re.findall(r"<li[^>]*>.*?</li>", pl_html, flags=re.I | re.S)
-        print(f"  Chrome #PL satıcı sayısı: {len(items)}")
-        for i, it in enumerate(items[:2], 1):
-            clean_it = re.sub(r"\s+", " ", it).strip()[:450]
-            print(f"  Satıcı {i}: {clean_it}")
-
-        c_links = re.findall(r'href=["\']([^"\']*(?:/c/\?|akakce\.com/c/)[^"\']*)["\']', pl_html, flags=re.I)
-        print(f"  Chrome /c/ yönlendirme linki sayısı: {len(c_links)}")
-        for cl in c_links[:3]:
-            full = urljoin("https://www.akakce.com", html.unescape(cl))
-            rr = requests.get(full, headers={"User-Agent": USER_AGENT, "Referer": prod_url}, allow_redirects=False, timeout=10)
-            target = rr.headers.get("Location", "")[:120]
-            print(f"    -> HTTP {rr.status_code} | Hedef: {target}")
-    except Exception as exc:
-        print(f"  Akakçe Chrome kontrol hatası: {type(exc).__name__}: {exc}")
 
 
 def main():
     log_system_ready()
     history = load_history()
     chosen = get_single_product(history)
-    if chosen:
-        chosen = enrich_product_text(chosen)
-        story_path, reel_path = create_media(chosen)
-        print(f"\n[MEDYA OK] {story_path} ve {reel_path} oluşturuldu.")
+    if not chosen:
+        return
 
-        if TEST_MODE:
-            print("\n================ TEST MODU ÖZETİ (YAYIN YAPILMADI) ================")
-            print(f"Mağaza      : {chosen['store']}")
-            print(f"Başlık      : {chosen['title']}")
-            print(f"Liste Fiyatı: {chosen['old_price']}")
-            print(f"Güncel Fiyat: {chosen['price']} (%{chosen['discount_pct']} indirim)")
-            print(f"Ürün URL    : {chosen['url']}")
-            print(f"Görsel URL  : {chosen['image_url']}")
-            print(f"Kart Başlık : {chosen['headline']}")
-            print(f"Rozet       : {chosen['badge']}")
-            print(f"Reels Metni :\n{chosen['full_caption']}")
-            print("===================================================================")
-        else:
-            if publish_story_and_reel(story_path, reel_path, chosen):
-                history.append(chosen["url"])
-                save_history(history)
-                print("[YAYIN OK] history.json güncellendi.")
+    chosen = enrich_product_text(chosen)
+    story_path, reel_path = create_media(chosen)
+    print(f"\n[MEDYA OK] {story_path} ve {reel_path} oluşturuldu.")
+    print(f"[SEÇİLEN] {chosen['store']} | {chosen['title']} | {chosen['old_price']} -> {chosen['price']} (%{chosen['discount_pct']})")
+    print(f"[URL]     {chosen['url']}")
 
     if TEST_MODE:
-        probe_akakce_chrome()
+        print("[TEST_MODE] Canlı yayın kapalı, işlem burada durdu.")
+        return
+
+    if publish_story_and_reel(story_path, reel_path, chosen):
+        history.append(chosen["url"])
+        save_history(history)
+        print("[TAMAMLANDI] Hikaye + Reels yayınlandı ve history.json güncellendi.")
 
 
 if __name__ == "__main__":
