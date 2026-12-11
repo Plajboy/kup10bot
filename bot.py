@@ -41,11 +41,6 @@ TL_PRICE_RE = re.compile(r"(\d{1,3}(?:\.\d{3})*(?:,\d{1,2})?|\d+(?:,\d{1,2})?)\s
 PLAIN_PRICE_RE = re.compile(r"^\s*(\d{1,3}(?:\.\d{3})*(?:,\d{1,2})?|\d+(?:,\d{1,2})?)\s*(?:TL|₺)?\s*$", re.I)
 VOID_TAGS = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
 
-DEAL_PAGES = [
-    ("Hepsiburada Süper Fiyatlar", "https://www.hepsiburada.com/super-fiyat-super-teklif"),
-    ("Hepsiburada Günün Fırsatı", "https://www.hepsiburada.com/gunun-firsati-teklifi"),
-]
-
 SEARCH_TOPICS = [
     "spor ayakkabı",
     "sırt çantası",
@@ -65,6 +60,8 @@ SEARCH_TOPICS = [
     "kamp sandalyesi",
     "nevresim takımı",
     "cilt bakım serumu",
+    "koşu ayakkabısı",
+    "tost makinesi",
 ]
 
 
@@ -249,7 +246,6 @@ def extract_hepsiburada_discounted_urls(listing_dom: str, history_set: set[str])
     page_title = strip_tags(m_title.group(1))[:65] if m_title else "(başlık yok)"
     print(f"  Sayfa boyutu: {len(listing_dom)} | Başlık: '{page_title}'")
 
-    # Üst menü / footer içindeki sabit telefon reklamlarını temizle
     body_dom = re.sub(r"<header\b[^>]*>.*?</header>", " ", listing_dom, flags=re.I | re.S)
     body_dom = re.sub(r"<nav\b[^>]*>.*?</nav>", " ", body_dom, flags=re.I | re.S)
     body_dom = re.sub(r"<footer\b[^>]*>.*?</footer>", " ", body_dom, flags=re.I | re.S)
@@ -264,7 +260,6 @@ def extract_hepsiburada_discounted_urls(listing_dom: str, history_set: set[str])
             if not full or full in history_set or not PRODUCT_URL_RE.match(full):
                 continue
 
-            # Sadece bu ürün linkinin hemen arkasındaki kart alanına bak
             snippet = html_src[m.end() : min(len(html_src), m.end() + 2200)]
             next_prod = re.search(r'href=["\'][^"\']+-(?:p|pm)-[a-z0-9]+', snippet, flags=re.I)
             if next_prod and next_prod.start() > 150:
@@ -273,13 +268,11 @@ def extract_hepsiburada_discounted_urls(listing_dom: str, history_set: set[str])
             score = 0
             text_snip = strip_tags(snippet)
 
-            # Kartta doğrudan %10-%85 arası indirim rozeti var mı?
             for p_str in re.findall(r"%\s*(\d{2})", text_snip):
                 p = int(p_str)
                 if MIN_DISCOUNT_PCT <= p <= MAX_DISCOUNT_PCT:
                     score = max(score, p)
 
-            # Kartta birden fazla fiyat varsa oranını kontrol et
             prices = sorted(set(extract_tl_prices(text_snip)))
             if len(prices) >= 2:
                 calc_pct = round(((prices[-1] - prices[0]) / prices[-1]) * 100)
@@ -297,7 +290,6 @@ def extract_hepsiburada_discounted_urls(listing_dom: str, history_set: set[str])
     if len(scored) < 5:
         scored = collect_scored(listing_dom)
 
-    # Sayfa içi JSON verisinde discountRate geçen SKU'lara ek öncelik ver
     for m_dr in re.finditer(r'"discountRate"\s*:\s*(\d{2})', listing_dom):
         rate = int(m_dr.group(1))
         if not (MIN_DISCOUNT_PCT <= rate <= MAX_DISCOUNT_PCT):
@@ -319,13 +311,11 @@ def extract_hepsiburada_discounted_urls(listing_dom: str, history_set: set[str])
     random.shuffle(warm)
     random.shuffle(normal)
 
-    print(f"  Toplam tekil ürün: {len(scored)} | >=%{MIN_DISCOUNT_PCT} indirim sinyali: {len(hot)} | Sepette/eski fiyat sinyali: {len(warm)}")
+    print(f"  Toplam tekil ürün: {len(scored)} | >=%{MIN_DISCOUNT_PCT} indirim sinyali: {len(hot)}")
     return top_hot + rest_hot + warm + normal
 
 
 class ProductPriceParser(HTMLParser):
-    """Ürün detay sayfasındaki iç içe geçmiş data-test-id fiyat etiketlerini okur."""
-
     TARGET_TIDS = {
         "checkout-price",
         "price-current-price",
@@ -396,7 +386,6 @@ def first_valid_prices(captured: dict, keys: list[str]) -> list[float]:
 
 
 def extract_hepsiburada_prices(dom: str, ld_price):
-    """Hem liste fiyatı indirimini hem de sepette indirimi ürün sayfasından doğrular."""
     parser = ProductPriceParser()
     parser.feed(dom)
     cap = parser.captured
@@ -559,8 +548,8 @@ def get_single_product(history: list[str]):
     verified = []
     checked_urls = set()
 
-    sources = list(DEAL_PAGES)
-    random.shuffle(sources)
+    # Önce bol indirimli arama kategorileri, yedek olarak Günün Fırsatı
+    sources = []
     for topic in random.sample(SEARCH_TOPICS, k=4):
         sources.append(
             (
@@ -568,6 +557,7 @@ def get_single_product(history: list[str]):
                 f"https://www.hepsiburada.com/ara?q={quote_plus(topic)}",
             )
         )
+    sources.append(("Hepsiburada Günün Fırsatı", "https://www.hepsiburada.com/gunun-firsati-teklifi"))
 
     for label, list_url in sources:
         print(f"\n=== {label} ===")
@@ -578,14 +568,14 @@ def get_single_product(history: list[str]):
             continue
 
         urls = extract_hepsiburada_discounted_urls(dom, history_set)
-        for u in urls[:7]:
+        for u in urls[:6]:
             if u in checked_urls:
                 continue
             checked_urls.add(u)
             item = inspect_hepsiburada_product(u)
             if item:
                 verified.append(item)
-                if len(verified) >= 2 or len(checked_urls) >= 5:
+                if len(verified) >= 2:
                     break
         if verified:
             break
@@ -712,30 +702,50 @@ def create_media(product: dict):
 
     story_path, reel_path = "story.jpg", "reel.mp4"
     bg.save(story_path, quality=95)
-    subprocess.run(
-        [
-            imageio_ffmpeg.get_ffmpeg_exe(),
-            "-y",
-            "-loop",
-            "1",
-            "-i",
-            story_path,
-            "-c:v",
-            "libx264",
-            "-t",
-            "7",
-            "-pix_fmt",
-            "yuv420p",
-            reel_path,
-        ],
-        check=True,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
+
+    ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+    try:
+        # Reels uyumluluğu için sessiz ses kanalı ekleyerek 7 sn MP4 üret
+        subprocess.run(
+            [
+                ffmpeg,
+                "-y",
+                "-loop", "1",
+                "-i", story_path,
+                "-f", "lavfi",
+                "-i", "anullsrc=channel_layout=stereo:sample_rate=44100",
+                "-c:v", "libx264",
+                "-c:a", "aac",
+                "-b:a", "128k",
+                "-t", "7",
+                "-pix_fmt", "yuv420p",
+                "-shortest",
+                reel_path,
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception:
+        subprocess.run(
+            [
+                ffmpeg,
+                "-y",
+                "-loop", "1",
+                "-i", story_path,
+                "-c:v", "libx264",
+                "-t", "7",
+                "-pix_fmt", "yuv420p",
+                reel_path,
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
     return story_path, reel_path
 
 
-def publish_story_and_reel(story_path: str, reel_path: str, chosen: dict) -> bool:
+def publish_story_and_reel(story_path: str, reel_path: str, chosen: dict) -> tuple[bool, bool]:
     sid = os.environ.get("IG_SESSIONID", "").strip()
     if not sid:
         raise RuntimeError("IG_SESSIONID eksik; tıklanabilir linkli Hikaye paylaşılamaz.")
@@ -743,43 +753,64 @@ def publish_story_and_reel(story_path: str, reel_path: str, chosen: dict) -> boo
     from instagrapi import Client
     from instagrapi.types import StoryLink
 
+    story_ok = False
+    reel_ok = False
+    cl = Client()
+
     print("[YAYIN] 1/2 Tıklanabilir linkli Hikaye yükleniyor...")
     try:
-        cl = Client()
         cl.login_by_sessionid(sid)
         cl.photo_upload_to_story(
             Path(story_path),
             links=[StoryLink(webUri=chosen["url"], x=0.5, y=0.76, width=0.45, height=0.07)],
         )
+        story_ok = True
         print("[YAYIN OK] Tıklanabilir linkli Hikaye yayınlandı!")
     except Exception as exc:
         print(f"[HATA] Hikaye paylaşımı başarısız ({type(exc).__name__}: {exc})")
-        print("[BİLGİ] IG_SESSIONID süresi dolmuş veya Instagram doğrulama istemiş olabilir. Reels paylaşılmadı.")
-        return False
+        print("[BİLGİ] IG_SESSIONID süresi dolmuş veya Instagram doğrulama istemiş olabilir. Reels atlandı.")
+        return False, False
 
-    print("[YAYIN] 2/2 Reels yükleniyor...")
-    _, reel_url = publisher.upload_assets(story_path, reel_path)
-    token = os.environ["IG_ACCESS_TOKEN"].strip()
-    ig_id = os.environ["IG_USER_ID"].strip()
+    print("[YAYIN] 2/2 Reels yükleniyor (Resmî Meta API deneniyor)...")
+    try:
+        _, reel_url = publisher.upload_assets(story_path, reel_path)
+        token = os.environ["IG_ACCESS_TOKEN"].strip()
+        ig_id = os.environ["IG_USER_ID"].strip()
 
-    reel = publisher.checked_json(
-        requests.post(
-            f"{publisher.GRAPH}/{ig_id}/media",
-            data={
-                "media_type": "REELS",
-                "video_url": reel_url,
-                "caption": chosen["full_caption"],
-                "share_to_feed": "true",
-                "access_token": token,
-            },
-            timeout=40,
-        ),
-        "Reels konteyneri oluşturulamadı",
-    )
-    publisher.poll_container(reel["id"], token)
-    reel_result = publisher.publish_container(reel["id"], ig_id, token)
-    print("[YAYIN OK] Reels yayınlandı!")
-    return bool(reel_result.get("id"))
+        reel = publisher.checked_json(
+            requests.post(
+                f"{publisher.GRAPH}/{ig_id}/media",
+                data={
+                    "media_type": "REELS",
+                    "video_url": reel_url,
+                    "caption": chosen["full_caption"],
+                    "share_to_feed": "true",
+                    "access_token": token,
+                },
+                timeout=40,
+            ),
+            "Reels konteyneri oluşturulamadı",
+        )
+        publisher.poll_container(reel["id"], token)
+        reel_result = publisher.publish_container(reel["id"], ig_id, token)
+        reel_ok = bool(reel_result.get("id"))
+        if reel_ok:
+            print("[YAYIN OK] Reels (Resmî Meta API ile) yayınlandı!")
+    except Exception as exc:
+        print(f"[UYARI] Resmî Meta API Reels hatası: {exc}")
+        print("[YAYIN] Yedek yol deneniyor: Reels doğrudan oturum (instagrapi) ile yükleniyor...")
+        try:
+            cl.clip_upload(
+                Path(reel_path),
+                caption=chosen["full_caption"],
+                thumbnail=Path(story_path),
+            )
+            reel_ok = True
+            print("[YAYIN OK] Reels (oturum/instagrapi yedek yoluyla) yayınlandı!")
+        except Exception as exc2:
+            print(f"[HATA] Yedek Reels yükleme de başarısız ({type(exc2).__name__}: {exc2})")
+
+    return story_ok, reel_ok
 
 
 def main():
@@ -802,10 +833,11 @@ def main():
         print("[TEST_MODE] Canlı yayın kapalı, işlem burada durdu.")
         return
 
-    if publish_story_and_reel(story_path, reel_path, chosen):
+    story_ok, reel_ok = publish_story_and_reel(story_path, reel_path, chosen)
+    if story_ok or reel_ok:
         history.append(chosen["url"])
         save_history(history)
-        print("[TAMAMLANDI] Hikaye + Reels yayınlandı ve history.json güncellendi.")
+        print(f"[TAMAMLANDI] Hikaye={'OK' if story_ok else 'HATA'} | Reels={'OK' if reel_ok else 'HATA'} | history.json güncellendi.")
 
 
 if __name__ == "__main__":
