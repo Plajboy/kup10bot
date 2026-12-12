@@ -30,7 +30,7 @@ def checked_json(response, label):
     return data
 
 
-def update_current_link(product_url, title):
+def update_current_link(product_url, title, story_url=""):
     parsed = urlsplit(product_url)
     host = (parsed.hostname or "").lower().rstrip(".")
     if parsed.scheme != "https" or not any(
@@ -58,6 +58,7 @@ def update_current_link(product_url, title):
     content = {
         "title": str(title)[:160],
         "url": product_url,
+        "story_url": story_url,
         "updated_at": datetime.now(timezone.utc).isoformat(),
     }
     payload = {
@@ -79,7 +80,8 @@ def update_current_link(product_url, title):
         check = requests.get(raw_url, params={"t": int(time.time())}, timeout=15)
         if check.ok:
             try:
-                if check.json().get("url") == product_url:
+                body = check.json()
+                if body.get("url") == product_url and (not story_url or body.get("story_url") == story_url):
                     return
             except ValueError:
                 pass
@@ -156,8 +158,8 @@ def publish_instagram_media(story_path, reel_path, product_url, caption, title):
     token = os.environ["IG_ACCESS_TOKEN"].strip()
     ig_id = os.environ["IG_USER_ID"].strip()
 
-    update_current_link(product_url, title)
     story_url, reel_url = upload_assets(story_path, reel_path)
+    update_current_link(product_url, title, story_url=story_url)
 
     story = checked_json(
         requests.post(
