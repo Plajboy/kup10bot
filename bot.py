@@ -1,5 +1,4 @@
 import html
-import importlib.metadata
 import json
 import os
 import random
@@ -21,12 +20,9 @@ import publisher
 
 # ==============================================================================
 # AYARLAR:
-# TEST_MODE = False       -> Canlı yayın yapar (Tıklanabilir Hikaye + Reels).
-# USE_META_API_REELS      -> Meta uygulaması engelli olduğu için False;
-#                            Reels doğrudan çalışan oturumla hızlı yüklenir.
+# TEST_MODE = False -> Canlı yayın yapar (Resmî Meta Graph API üzerinden).
 # ==============================================================================
 TEST_MODE = False
-USE_META_API_REELS = False
 
 HISTORY_FILE = "history.json"
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
@@ -104,15 +100,12 @@ SEARCH_TOPICS = [
 
 
 def log_system_ready():
-    try:
-        ig_ver = importlib.metadata.version("instagrapi")
-    except Exception:
-        ig_ver = "YÜKLÜ DEĞİL!"
     print(f"[SİSTEM] TEST_MODE      : {TEST_MODE}")
-    print(f"[SİSTEM] instagrapi     : {ig_ver}")
-    print(f"[SİSTEM] Filigran       : Dahili yuvarlaksız köşe filigranı")
+    print("[SİSTEM] Yayın Kanalı   : Resmî Meta Graph API (publisher.py)")
+    print("[SİSTEM] Filigran       : Dahili yuvarlaksız köşe filigranı")
     print(f"[SİSTEM] GEMINI_API_KEY : {'TANIMLI' if os.getenv('GEMINI_API_KEY') else 'EKSİK'}")
-    print(f"[SİSTEM] IG_SESSIONID   : {'TANIMLI' if os.getenv('IG_SESSIONID') else 'EKSİK'}")
+    print(f"[SİSTEM] IG_ACCESS_TOKEN: {'TANIMLI' if os.getenv('IG_ACCESS_TOKEN') else 'EKSİK'}")
+    print(f"[SİSTEM] IG_USER_ID     : {'TANIMLI' if os.getenv('IG_USER_ID') else 'EKSİK'}")
 
 
 def load_history():
@@ -763,9 +756,9 @@ def enrich_product_text(product: dict) -> dict:
         Sayfadaki Eski/Liste Fiyatı: {product['old_price']} ({default_badge})
 
         KURALLAR:
-        - Fiyat veya teknik özellik uydurma.
-        - "Son 30 günün en düşüğü" gibi kanıtlanmamış iddialar yazma.
-        - SADECE JSON dön:
+- Fiyat veya teknik özellik uydurma.
+- "Son 30 günün en düşüğü" gibi kanıtlanmamış iddialar yazma.
+- SADECE JSON dön:
         {{
           "headline": "Ürünü anlatan 3-5 kelimelik, 2 satıra sığacak çok vurucu Türkçe afiş başlığı (Ör: KOŞU KONFORUNDA BÜYÜK İNDİRİM)",
           "caption": "Reels izleyenleri durduracak, ürünü ve sayfadaki fiyat avantajını anlatan akıcı 2 Türkçe cümle (link yazma)",
@@ -781,7 +774,7 @@ def enrich_product_text(product: dict) -> dict:
             f"🔥 {product['title']} şimdi {product['store']} mağazasında {product['old_price']} yerine {product['price']}!",
         )
         tags = merge_viral_hashtags(data.get("hashtags", ""), product["store"])
-        product["full_caption"] = f"{cap}\n\n🔗 Ürün linki hikayede!\n\n{tags}"
+        product["full_caption"] = f"{cap}\n\n🔗 Link profilde!\n\n{tags}"
     except Exception as exc:
         print(f"[UYARI] Gemini metin fallback: {type(exc).__name__}")
         product["headline"] = "GÜNÜN FIRSAT ÜRÜNÜ"
@@ -790,7 +783,7 @@ def enrich_product_text(product: dict) -> dict:
         product["full_caption"] = (
             f"🔥 {product['title']} şimdi {product['store']} mağazasında "
             f"{product['old_price']} yerine {product['price']}!\n\n"
-            f"🔗 Ürün linki hikayede!\n\n{tags}"
+            f"🔗 Link profilde!\n\n{tags}"
         )
     return product
 
@@ -858,10 +851,8 @@ def apply_watermark(bg: Image.Image, box: tuple[int, int, int, int], font_path: 
     right_x = bw - margin_x
     top_y = bh - margin_y - total_h
 
-    # Üst satır: kup10 (sağa hizalı, silik)
     tdraw.text((right_x, top_y), top_txt, fill=(135, 135, 142, 105), font=f_top, anchor="rt")
 
-    # Alt satır: minik etiket ikonu + indirim (yuvarlak/arka plan yok)
     bot_y = top_y + h_top + 5
     row_left = right_x - row_w
     tag_top = bot_y + 2
@@ -919,7 +910,6 @@ def create_media(product: dict):
     py_img = box_y1 + ((box_y2 - box_y1) - cover.height) // 2
     bg.paste(cover, (px_img, py_img))
 
-    # Ürün fotoğrafı kutusunun sağ alt köşesine küçük, yuvarlaksız filigran bas
     bg = apply_watermark(bg, (box_x1, box_y1, box_x2, box_y2), bold_path)
     draw = ImageDraw.Draw(bg)
 
@@ -1028,73 +1018,22 @@ def create_media(product: dict):
 
 
 def publish_story_and_reel(story_path: str, reel_path: str, chosen: dict) -> tuple[bool, bool]:
-    sid = os.environ.get("IG_SESSIONID", "").strip()
-    if not sid:
-        raise RuntimeError("IG_SESSIONID eksik; tıklanabilir linkli Hikaye paylaşılamaz.")
-
-    from instagrapi import Client
-    from instagrapi.types import StoryLink
-
-    story_ok = False
-    reel_ok = False
-    cl = Client()
-
-    print("[YAYIN] 1/2 Tıklanabilir linkli Hikaye yükleniyor...")
+    print("[YAYIN] Resmî Meta Graph API üzerinden Hikaye ve Reels yayınlanıyor...")
     try:
-        cl.login_by_sessionid(sid)
-        cl.photo_upload_to_story(
-            Path(story_path),
-            links=[StoryLink(webUri=chosen["url"], x=0.5, y=0.85, width=0.40, height=0.06)],
+        ok = publisher.publish_instagram_media(
+            story_path=story_path,
+            reel_path=reel_path,
+            product_url=chosen["url"],
+            caption=chosen["full_caption"],
+            title=chosen["title"],
         )
-        story_ok = True
-        print("[YAYIN OK] Tıklanabilir linkli Hikaye yayınlandı!")
-    except Exception as exc:
-        print(f"[HATA] Hikaye paylaşımı başarısız ({type(exc).__name__}: {exc})")
-        print("[BİLGİ] IG_SESSIONID süresi dolmuş veya Instagram doğrulama istemiş olabilir. Reels atlandı.")
+        if ok:
+            print("[YAYIN OK] Hikaye ve Reels resmî Graph API ile yayınlandı!")
+            return True, True
         return False, False
-
-    if USE_META_API_REELS:
-        print("[YAYIN] 2/2 Reels yükleniyor (Resmî Meta API)...")
-        try:
-            _, reel_url = publisher.upload_assets(story_path, reel_path)
-            token = os.environ["IG_ACCESS_TOKEN"].strip()
-            ig_id = os.environ["IG_USER_ID"].strip()
-            reel = publisher.checked_json(
-                requests.post(
-                    f"{publisher.GRAPH}/{ig_id}/media",
-                    data={
-                        "media_type": "REELS",
-                        "video_url": reel_url,
-                        "caption": chosen["full_caption"],
-                        "share_to_feed": "true",
-                        "access_token": token,
-                    },
-                    timeout=40,
-                ),
-                "Reels konteyneri oluşturulamadı",
-            )
-            publisher.poll_container(reel["id"], token)
-            reel_result = publisher.publish_container(reel["id"], ig_id, token)
-            reel_ok = bool(reel_result.get("id"))
-            if reel_ok:
-                print("[YAYIN OK] Reels (Resmî Meta API ile) yayınlandı!")
-        except Exception as exc:
-            print(f"[UYARI] Resmî Meta API Reels hatası: {exc}")
-
-    if not reel_ok:
-        print("[YAYIN] 2/2 Reels yükleniyor...")
-        try:
-            cl.clip_upload(
-                Path(reel_path),
-                caption=chosen["full_caption"],
-                thumbnail=Path(story_path),
-            )
-            reel_ok = True
-            print("[YAYIN OK] Reels yayınlandı!")
-        except Exception as exc2:
-            print(f"[HATA] Reels yükleme başarısız ({type(exc2).__name__}: {exc2})")
-
-    return story_ok, reel_ok
+    except Exception as exc:
+        print(f"[HATA] Resmî Graph API yayınlama başarısız ({type(exc).__name__}: {exc})")
+        return False, False
 
 
 def probe_other_stores():
