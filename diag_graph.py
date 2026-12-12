@@ -13,7 +13,6 @@ def main():
     if not token or not ig_id:
         return
 
-    # 1. Token ve temel izin kontrolü
     r_me = requests.get(
         f"{GRAPH}/me",
         params={"fields": "id,name", "access_token": token},
@@ -28,7 +27,6 @@ def main():
     )
     print("2) /me/permissions:", r_perms.status_code, r_perms.text)
 
-    # 2. Hedef Instagram hesabının okunabilirliği
     r_ig = requests.get(
         f"{GRAPH}/{ig_id}",
         params={"fields": "id,username,account_type", "access_token": token},
@@ -36,7 +34,6 @@ def main():
     )
     print("3) /ig_id:", r_ig.status_code, r_ig.text)
 
-    # 3. İçerik konteyneri uç noktasına yetki/blok kontrolü (geçersiz URL ile test)
     r_test = requests.post(
         f"{GRAPH}/{ig_id}/media",
         data={
