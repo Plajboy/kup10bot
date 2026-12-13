@@ -8,7 +8,7 @@ from urllib.parse import urlsplit
 
 import requests
 
-API_VERSION = os.getenv("IG_GRAPH_API_VERSION", "v27.0")
+API_VERSION = (os.getenv("IG_GRAPH_API_VERSION") or "v27.0").strip()
 GRAPH = f"https://graph.facebook.com/{API_VERSION}"
 GITHUB_API = "https://api.github.com"
 PRODUCT_DOMAINS = (
@@ -81,7 +81,9 @@ def update_current_link(product_url, title, story_url=""):
         if check.ok:
             try:
                 body = check.json()
-                if body.get("url") == product_url and (not story_url or body.get("story_url") == story_url):
+                if body.get("url") == product_url and (
+                    not story_url or body.get("story_url") == story_url
+                ):
                     return
             except ValueError:
                 pass
@@ -155,4 +157,30 @@ def publish_container(container_id, ig_id, token):
 
 
 def publish_instagram_media(story_path, reel_path, product_url, caption, title):
-    token = os.environ
+    token = (os.getenv("IG_ACCESS_TOKEN") or "").strip()
+    ig_id = (os.getenv("IG_USER_ID") or "").strip()
+    if not token or not ig_id:
+        raise RuntimeError("IG_ACCESS_TOKEN veya IG_USER_ID tanımlı değil")
+
+    story_url, reel_url = upload_assets(story_path, reel_path)
+    print(f"[MEDYA RELEASE OK] story_url={story_url} | reel_url={reel_url}")
+
+    create_resp = requests.post(
+        f"{GRAPH}/{ig_id}/media",
+        data={
+            "media_type": "REELS",
+            "video_url": reel_url,
+            "caption": caption,
+            "access_token": token,
+        },
+        timeout=40,
+    )
+    reel_container = checked_json(create_resp, "Instagram Reels konteyneri oluşturulamadı")
+    creation_id = reel_container["id"]
+    poll_container(creation_id, token)
+    published = publish_container(creation_id, ig_id, token)
+    print(f"[REELS OK] Yayınlandı | id={published.get('id')}")
+
+    update_current_link(product_url, title, story_url=story_url)
+    print("[CURRENT.JSON OK] Güncel ürün ve story_url repoya yazıldı.")
+    return True
