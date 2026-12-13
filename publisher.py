@@ -155,42 +155,4 @@ def publish_container(container_id, ig_id, token):
 
 
 def publish_instagram_media(story_path, reel_path, product_url, caption, title):
-    token = os.environ["IG_ACCESS_TOKEN"].strip()
-    ig_id = os.environ["IG_USER_ID"].strip()
-
-    story_url, reel_url = upload_assets(story_path, reel_path)
-    update_current_link(product_url, title, story_url=story_url)
-
-    story = checked_json(
-        requests.post(
-            f"{GRAPH}/{ig_id}/media",
-            data={
-                "image_url": story_url,
-                "media_type": "STORIES",
-                "access_token": token,
-            },
-            timeout=40,
-        ),
-        "Story konteyneri oluşturulamadı",
-    )
-    poll_container(story["id"], token)
-    story_result = publish_container(story["id"], ig_id, token)
-
-    reel = checked_json(
-        requests.post(
-            f"{GRAPH}/{ig_id}/media",
-            data={
-                "media_type": "REELS",
-                "video_url": reel_url,
-                "caption": caption,
-                "share_to_feed": "true",
-                "access_token": token,
-            },
-            timeout=40,
-        ),
-        "Reels konteyneri oluşturulamadı",
-    )
-    poll_container(reel["id"], token)
-    reel_result = publish_container(reel["id"], ig_id, token)
-
-    return bool(story_result.get("id") and reel_result.get("id"))
+    token = os.environ
